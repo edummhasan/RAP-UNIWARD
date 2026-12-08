@@ -1,5 +1,5 @@
 {
-  "application_version": "1.0.0.1",
+  "application_version": "1.1.0.0",
   "schema_version": "1.0",
   "artifact": "audit_final_qf.csv",
   "columns": [

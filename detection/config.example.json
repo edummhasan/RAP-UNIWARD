@@ -1,0 +1,26 @@
+{
+  "repo": "~/RAP-UNIWARD-main",
+  "images": "/data/rap/source_png",
+  "messages": "~/RAP-UNIWARD-main/dataset/messages",
+  "work": "/data/rap/detection_work",
+
+  "geometries": ["444", "422", "420", "440", "411", "441", "410"],
+  "sweep_geometries": ["420", "444"],
+  "adaptive": true,
+  "adaptive_qf_range": [75, 100],
+  "qfs": [75, 95],
+  "payloads": [0.01, 0.02, 0.05],
+  "methods": ["rap", "juniward", "uerd", "siuniward", "juniward_band"],
+  "features": ["dctr"],
+  "reference_check": true,
+
+  "workers": 16,
+  "rap_backend": "CPU",
+  "java_opts": "-Djava.awt.headless=true -Xmx3g",
+  "keep_jpegs": false,
+  "rap_band": [16, 47],
+  "seed": 20261208,
+  "splits": 10,
+  "min_images": 20,
+  "fld": {"d_sub": "automatic", "L": "automatic", "max_base_learners": 500}
+}

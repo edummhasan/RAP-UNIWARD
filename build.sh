@@ -29,7 +29,8 @@ if [[ "$JAVA_ONLY" == true ]] && ! "${JAVAC[@]}" --help | grep -A1 'Supported re
   echo 'Using matching compiler/runtime APIs for the Java-only check (ct.sym unavailable).'
 fi
 VERSION="$(<VERSION)"
-[[ "$VERSION" == 1.0.0.1 ]] || { echo 'Unexpected VERSION file' >&2; exit 2; }
+SOURCE_VERSION="$(sed -n '/APPLICATION_VERSION =/{n;s/[^0-9.]//gp;}' src/main/java/thesis/rap/app/RapUniward.java)"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$VERSION" == "$SOURCE_VERSION" ]] || { echo "VERSION ($VERSION) must match APPLICATION_VERSION in RapUniward.java ($SOURCE_VERSION)" >&2; exit 2; }
 BUILD="$ROOT/build"; CLASSES="$BUILD/classes"; TEST_CLASSES="$BUILD/test-classes"; NATIVE="$BUILD/native"
 CUDA_ROOT="${CUDA_ROOT:-/usr/local/cuda}"; NVCC="${NVCC:-$CUDA_ROOT/bin/nvcc}"
 ROCM_ROOT="${ROCM_ROOT:-/opt/rocm}"; HIPCC="${HIPCC:-$ROCM_ROOT/bin/hipcc}"

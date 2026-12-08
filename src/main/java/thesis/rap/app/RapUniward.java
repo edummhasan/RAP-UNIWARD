@@ -63,7 +63,7 @@ public final class RapUniward {
     private static final int DEFAULT_MAX_QF = 100;
     
     private static final String APPLICATION_VERSION =
-            "1.0.0.1";
+            "1.1.0.0";
     private static final int[] AUTO_EXTRACTION_HEIGHTS = {
             StcCarrierPlan.DEFAULT_STC_HEIGHT,
             StcCarrierPlan.RESEARCH_STC_HEIGHT
@@ -193,10 +193,23 @@ public final class RapUniward {
                 ).print();
             }
 
+            case "export-reference" -> {
+                requireOnlyOptions(o, Set.of(
+                        "--png", "--out", "--qf", "--geometryMode", "--precoverDir"));
+                int status = ReferenceExport.run(
+                        Path.of(req(o, "--png")),
+                        Path.of(req(o, "--out")),
+                        Integer.parseInt(req(o, "--qf")),
+                        req(o, "--geometryMode"),
+                        o.containsKey("--precoverDir")
+                                ? Path.of(o.get("--precoverDir")) : null);
+                if (status != 0) System.exit(status);
+            }
+
             default -> throw new IllegalArgumentException(
                     "Unknown mode: " + mode
                             + ". Permitted modes are embed, batch-embed, extract, "
-                            + "summarize, and detector-summary.");
+                            + "summarize, detector-summary, and export-reference.");
             }
         }
     }
@@ -3490,11 +3503,24 @@ public final class RapUniward {
     static QfRange qfRange(Map<String, String> options) {
         int minQf = Integer.parseInt(options.getOrDefault("--minQf", String.valueOf(DEFAULT_MIN_QF)));
         int maxQf = Integer.parseInt(options.getOrDefault("--maxQf", String.valueOf(DEFAULT_MAX_QF)));
-        if (minQf != DEFAULT_MIN_QF || maxQf != DEFAULT_MAX_QF) {
-            throw new IllegalArgumentException("Invalid conformance QF range: " + minQf + "-" + maxQf
-                    + ". The adaptive algorithms require the complete inclusive range 75-100.");
+        if (minQf == DEFAULT_MIN_QF && maxQf == DEFAULT_MAX_QF) {
+            return new QfRange(minQf, maxQf);
         }
-        return new QfRange(minQf, maxQf);
+        // Study overrides (detection study, QF-cap experiments). Both are opt-in
+        // environment switches; without them the conformance rule below applies.
+        //   RAP_ALLOW_CUSTOM_QF_RANGE=true : any min..max inside 75..100 (min <= max)
+        //   RAP_STUDY_ALLOW_FIXED_QF=true  : only min == max (one fixed QF)
+        boolean inside = minQf >= DEFAULT_MIN_QF && maxQf <= DEFAULT_MAX_QF && minQf <= maxQf;
+        boolean anyRange = "true".equalsIgnoreCase(System.getenv("RAP_ALLOW_CUSTOM_QF_RANGE"));
+        boolean fixedOnly = "true".equalsIgnoreCase(System.getenv("RAP_STUDY_ALLOW_FIXED_QF"));
+        if (inside && (anyRange || (fixedOnly && minQf == maxQf))) {
+            System.err.println("NON_CONFORMANCE_QF_RANGE " + minQf + "-" + maxQf
+                    + " (study mode, not the conformance 75-100 search)");
+            return new QfRange(minQf, maxQf);
+        }
+        throw new IllegalArgumentException("Invalid conformance QF range: " + minQf + "-" + maxQf
+                + ". The adaptive algorithms require the complete inclusive range 75-100."
+                + " For a study range inside 75-100 set RAP_ALLOW_CUSTOM_QF_RANGE=true.");
     }
 
     static GeometrySelection geometrySelection(
@@ -3629,6 +3655,7 @@ public final class RapUniward {
                 extract --png input.png --stego stego.jpg --outFile recovered.msg --encKeyEnv RAP_ENC_KEY --xorKeyEnv RAP_XOR_KEY --stcKeyEnv RAP_STC_KEY [--geometryMode ALL_GEOMETRY|444|422|420|440|411|441|410|comma-separated-subset] [--stcHeight auto|10|12]
                 summarize [--runs results/evaluation_runs.csv --positions results/evaluation_zz_positions.csv --channels results/evaluation_channels.csv --channelPositions results/evaluation_channel_zz_positions.csv --attempts results/evaluation_attempts.csv --outDir results/experiment_summary]
                 detector-summary --csv detector_scores.csv [--labelColumn label --scoreColumn score --out results/detector_summary.csv]
+                export-reference --png input.png --out cover.jpg --qf 75 --geometryMode 420 [--precoverDir dir]   (detection study: writes the embedder's canonical cover JPEG and, optionally, unrounded DCT coefficients)
                 """);
     }
 }

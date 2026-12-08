@@ -1,8 +1,8 @@
 # RAP-UNIWARD
 
-**Version 1.0.0.1**
+**Version 1.1.0.0**
 
-Reference-Assisted Probability-Aware UNIWARD: adaptive JPEG steganography for
+Reference-Assisted, Proxy-Regularized UNIWARD: adaptive JPEG steganography for
 normalized 24-bit RGB images, with quality-factor selection and pre-embedding
 statistical risk modeling. Sender and receiver share the same normalized PNG
 source and three independent secret inputs.
@@ -13,6 +13,13 @@ QF 75–100 for each requested sampling geometry and accepts an output only afte
 coefficient write-back checks, authenticated extraction and exact message equality.
 The seven supported geometries are 4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1, 4:4:1 and
 4:1:0. STC height 10 is the default; 12 is a separate supported profile.
+
+## Documentation
+
+* [docs/RUN_GUIDE.md](docs/RUN_GUIDE.md) — build, test, full grid re-run, paper numbers, detection study, release
+* [docs/PARAMETERS.md](docs/PARAMETERS.md) — every option, environment variable, property and key
+* [docs/CHANGES_v1.1.0.0.md](docs/CHANGES_v1.1.0.0.md) — what changed from 1.0.0.1 and where
+* [docs/RUNTIME.md](docs/RUNTIME.md) — runtime contract; [detection/README.md](detection/README.md) — detection study
 
 ## Requirements
 
@@ -40,7 +47,7 @@ RAP_BUILD_BACKEND=CPU ./build.sh
 ./run.sh --help
 ```
 
-The JAR is `build/rap-uniward-1.0.0.1.jar`. `build/native/` contains the host-built
+The JAR is `build/rap-uniward-1.1.0.0.jar`. `build/native/` contains the host-built
 JNI libraries. This is a self-contained source repository; it still needs the
 listed compiler, runtime and JPEG dependencies.
 
@@ -211,7 +218,7 @@ Tests use diagnostic fixtures; experiments require the actual corpus.
 git init -b main
 git add .
 git status --short
-git commit -m "Initial RAP-UNIWARD 1.0.0.1 source"
+git commit -m "RAP-UNIWARD 1.1.0.0 source"
 # Add your own remote and push when ready.
 ```
 

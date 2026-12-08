@@ -1,0 +1,19 @@
+# Build outputs (build.sh regenerates them)
+build/*
+!build/main-sources.txt
+
+# Inputs and run outputs stay local
+input/*
+!input/.gitkeep
+msg/*
+!msg/.gitkeep
+output/*
+!output/.gitkeep
+logs/*
+!logs/.gitkeep
+results/*
+!results/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
