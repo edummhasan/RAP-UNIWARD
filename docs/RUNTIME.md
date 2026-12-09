@@ -1,6 +1,6 @@
 # Runtime reference
 
-This contract describes RAP-UNIWARD 1.0.0.1. The source-defined terminal CSV column
+This contract describes RAP-UNIWARD 1.1.0.0. The source-defined terminal CSV column
 order is available in [result-schema.json](result-schema.json).
 
 ## Entry points and precedence
@@ -58,12 +58,13 @@ secrets in process arguments and shell history. Do not mix the two forms.
 | `extract` | `--png`, `--stego`, `--outFile` | Geometry, fixed QF interval, `--stcHeight auto\|10\|12` |
 | `summarize` | Defaults below | `--runs`, `--positions`, `--channels`, `--channelPositions`, `--attempts`, `--outDir` |
 | `detector-summary` | `--csv` | `--labelColumn` (label), `--scoreColumn` (score), `--out` |
+| `export-reference` | `--png`, `--out`, `--qf`, `--geometryMode` (one geometry) | `--precoverDir` (unrounded DCT, `.npy`); exit 3 if the QF cannot be encoded |
 | `--help`, `--version` | None | Print usage or application identity |
 
 | Shared option | Default / allowed values | Contract |
 | --- | --- | --- |
 | `--geometryMode` | `ALL_GEOMETRY`; single or comma-separated subset | `444,422,420,440,411,441,410`; colon labels also accepted |
-| `--minQf`, `--maxQf` | `75`, `100` | Fixed conformance range; other values are rejected |
+| `--minQf`, `--maxQf` | `75`, `100` | Conformance range; other values are rejected unless a study switch below is set |
 | `--selectionPolicy` | `capacity` | Capacity prefilter followed by full verification; no extra quality/security threshold |
 | `--stcHeight` | Embed: 10; extract: auto | Embed accepts 10 or 12; auto extraction tries 10 then 12 |
 | `--auditEnabled` | `true` | `true`/`false`; core verification remains mandatory |
@@ -74,6 +75,16 @@ The optional environment fallbacks are `RAP_STC_HEIGHT`, `RAP_AUDIT_ENABLED`,
 `RAP_AUDIT_MODE` and `RAP_AUDIT_PROFILE`. The batch wrapper uses `STC_HEIGHT` and
 `AUDIT_*` to set explicit CLI values; those wrapper values therefore override the
 corresponding engine fallbacks.
+
+## Study switches (1.1.0.0)
+
+| Environment variable | Effect |
+| --- | --- |
+| `RAP_ALLOW_CUSTOM_QF_RANGE=true` | Accepts `--minQf A --maxQf B` with 75 ≤ A ≤ B ≤ 100 and logs `NON_CONFORMANCE_QF_RANGE` |
+| `RAP_STUDY_ALLOW_FIXED_QF=true` | Accepts A = B only |
+
+These exist for the detection study and QF-cap experiments. Results produced with them are not
+conformance runs. Do not set them while running `test.sh`.
 
 ## Batch wrapper and concurrency
 
@@ -95,11 +106,11 @@ corresponding engine fallbacks.
 | `START_INDEX` | `--startIndex` | `1`, one-based terminal-condition index |
 | `PAIR_MODULO`, `PAIR_REMAINDER` | Shard ownership | `1`, `0`; remainder in 0..modulo−1 |
 | `SHARD_UNIT` | `--shardUnit` | `IMAGE`; direct CLI defaults to `PAIR` |
-| `MANIFEST` | `--manifest` | Unique CSV under `$RAP_REPORT_DIR/batch_manifests/` |
+| `MANIFEST` | `--manifest` | `$RAP_REPORT_DIR/batch_manifests/batch_v<VERSION>_<time>_<remainder>_<pid>.csv` |
 | `AUDIT_ENABLED`, `AUDIT_MODE`, `AUDIT_PROFILE` | Explicit audit CLI values | `true`, `RESULT_ONLY`, `THESIS` |
 | `DELETE_JPEGS_AFTER_EVALUATION` | `--deleteJpegsAfterEvaluation` | `false`; incompatible with resume |
-| `RAP_REPORT_DIR` | Ledgers/audit root | `results`; property override `rap.report.dir` |
-| `RAP_JAR` | JAR path | `build/rap-uniward-1.0.0.1.jar` |
+| `RAP_REPORT_DIR` | Ledgers/audit root | Wrapper: `results/v<VERSION>`; direct CLI: `results`; property override `rap.report.dir` |
+| `RAP_JAR` | JAR path | `build/rap-uniward-<VERSION>.jar` (1.1.0.0) |
 | `JAVA_OPTS` | JVM arguments | `-Djava.awt.headless=true` |
 
 Direct CLI batch execution defaults to `platform` mode with one worker, unlike the

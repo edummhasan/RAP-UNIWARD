@@ -22,7 +22,7 @@ case "$FAILOVER" in NONE|CPU|GPU_THEN_CPU) ;; *) echo 'RAP_FAILOVER_POLICY must 
 N="${#GPUS[@]}"; HOST_CPUS="$(nproc)"
 SLOTS="${SHARD_CPU_SLOTS:-$(( HOST_CPUS / N > 0 ? HOST_CPUS / N : 1 ))}"
 WAVE_OPTS="${JAVA_OPTS:--Djava.awt.headless=true -XX:MaxRAMPercentage=$(( 70 / N > 1 ? 70 / N : 1 ))}"
-RUN_ROOT="${RUN_ROOT:-results/multi_gpu_$(date +%Y%m%d_%H%M%S)_$$}"
+RUN_ROOT="${RUN_ROOT:-results/v$(<"$ROOT/VERSION")/multi_gpu_$(date +%Y%m%d_%H%M%S)_$$}"
 mkdir -p "$RUN_ROOT"
 RUN_ROOT="$(cd "$RUN_ROOT" && pwd)"
 [[ ! -e "$RUN_ROOT/invocation.lock" ]] || { echo 'Use a new RUN_ROOT for each multi-GPU invocation' >&2; exit 2; }

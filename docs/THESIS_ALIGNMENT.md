@@ -9,6 +9,16 @@ UNIWARD (RAP-UNIWARD)**. The standalone application, Java namespace, JNI symbols
 accelerator file/library names, environment settings, logs, commands and release
 metadata now use that identity. The application version is `1.0.0.1`.
 
+> **Name update, 5 December 2026.** The thesis now expands the acronym as
+> *Reference-Assisted, Proxy-Regularized UNIWARD*; the acronym, namespace and
+> release identifiers are unchanged. The review text below is kept as written on
+> 11 November 2026.
+
+> **Release 1.1.0.0, 8 December 2026.** Adds the `export-reference` command, the opt-in
+> study QF switches and the `detection/` study; the conformance search and the protocol
+> bytes are unchanged. This review, `docs/validation.json` and `docs/thesis-check.json`
+> describe release 1.0.0.1 and are kept as historical records.
+
 The review compared 17 LaTeX sources, the 68-entry bibliography, the implementation,
 and 19 supplied CSV summaries. The core mathematical choices inspected in the
 source agree with the declared thesis profile. The supplied aggregate results are

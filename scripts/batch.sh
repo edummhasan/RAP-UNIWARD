@@ -6,9 +6,12 @@ cd "$ROOT"
 : "${RAP_XOR_KEY:?Set RAP_XOR_KEY externally}"
 : "${RAP_STC_KEY:?Set RAP_STC_KEY externally}"
 export RAP_BACKEND="${RAP_BACKEND:-CPU}"
-export RAP_REPORT_DIR="${RAP_REPORT_DIR:-results}"
+RAP_VERSION="$(<"$ROOT/VERSION")"
+# Ledgers, audits and manifests of this release go to their own folder, so a new run
+# never appends to the records of an earlier release.
+export RAP_REPORT_DIR="${RAP_REPORT_DIR:-results/v$RAP_VERSION}"
 CPU_SLOTS="${CPU_SLOTS:-$(nproc)}"
-MANIFEST="${MANIFEST:-$RAP_REPORT_DIR/batch_manifests/batch_$(date +%Y%m%d_%H%M%S)_${PAIR_REMAINDER:-0}_$$.csv}"
+MANIFEST="${MANIFEST:-$RAP_REPORT_DIR/batch_manifests/batch_v${RAP_VERSION}_$(date +%Y%m%d_%H%M%S)_${PAIR_REMAINDER:-0}_$$.csv}"
 args=(batch-embed --pngDir "${INPUT_DIR:-input}" --msgDir "${MSG_DIR:-msg}" --outDir "${OUTPUT_DIR:-output}"
   --encKeyEnv RAP_ENC_KEY --xorKeyEnv RAP_XOR_KEY --stcKeyEnv RAP_STC_KEY
   --geometryMode "${GEOMETRIES:-ALL_GEOMETRY}" --stcHeight "${STC_HEIGHT:-10}"

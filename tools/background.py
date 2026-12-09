@@ -41,7 +41,8 @@ def main():
                 if not os.environ.get(name):
                     raise SystemExit(f'Set {name} externally')
             stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d_%H%M%S_%f')
-            log = control / f'batch_{stamp}.log'
+            version = (Path(__file__).resolve().parents[1] / 'VERSION').read_text().strip()
+            log = control / f'batch_v{version}_{stamp}.log'
             with log.open('ab') as output:
                 process = subprocess.Popen([str(ROOT / 'scripts/batch.sh')], cwd=ROOT,
                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,

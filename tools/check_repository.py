@@ -9,7 +9,10 @@ ROOT=Path(__file__).resolve().parents[1]
 errors=[]
 def require(condition, message):
     if not condition: errors.append(message)
-require((ROOT/'VERSION').read_text().strip()=='1.0.0.1','VERSION must be 1.0.0.1')
+_version=(ROOT/'VERSION').read_text().strip()
+_m=re.search(r'APPLICATION_VERSION\s*=\s*"([0-9.]+)"',(ROOT/'src/main/java/thesis/rap/app/RapUniward.java').read_text())
+require(bool(re.fullmatch(r'\d+\.\d+\.\d+\.\d+',_version)),'VERSION must be four dot-separated integers')
+require(_m is not None and _m.group(1)==_version,'VERSION must match APPLICATION_VERSION in RapUniward.java')
 allowed_domains=['AHP-PAYLOAD-AAD-V14.2.0-GEOM-V1','AHP-PAYLOAD-AAD-V14.2.0','ahp-order-v1','ahp-direction-v1']
 for p in (ROOT/'src').rglob('*'):
     if not p.is_file() or '__pycache__' in p.parts or p.suffix in ('.pyc', '.pyo'): continue

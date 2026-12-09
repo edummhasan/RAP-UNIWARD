@@ -20,11 +20,11 @@ public final class VerifiedOutputManifestSelfTest {
         Files.write(message, new byte[]{4, 5, 6});
         Files.write(stego, new byte[]{7, 8, 9});
         VerifiedOutputManifest.write(
-                stego, png, message, 75, 100, "1.0.0.1", 10,
+                stego, png, message, 75, 100, "1.1.0.0", 10,
                 SamplingGeometryMode.ALL_GEOMATRY,
                 SamplingGeometry.JPEG_444);
         assert VerifiedOutputManifest.matches(
-                stego, png, message, 75, 100, "1.0.0.1", 10,
+                stego, png, message, 75, 100, "1.1.0.0", 10,
                 SamplingGeometryMode.ALL_GEOMATRY,
                 SamplingGeometry.JPEG_444);
         String manifest = Files.readString(
@@ -51,7 +51,7 @@ public final class VerifiedOutputManifestSelfTest {
                 SamplingGeometryMode.ALL_GEOMATRY,
                 SamplingGeometry.JPEG_444);
         assert !VerifiedOutputManifest.matches(
-                stego, png, message, 75, 100, "1.0.0.1", 10,
+                stego, png, message, 75, 100, "1.1.0.0", 10,
                 SamplingGeometryMode.ALL_GEOMATRY,
                 SamplingGeometry.JPEG_420);
         // A sidecar from a different balancing profile must not authorize resume.
@@ -63,13 +63,13 @@ public final class VerifiedOutputManifestSelfTest {
                 manifest.replace("RAP-VERIFIED-OUTPUT-1", "RAP-VERIFIED-OUTPUT-7")}) {
             Files.writeString(VerifiedOutputManifest.sidecarFor(stego), incompatible);
             assert !VerifiedOutputManifest.matches(
-                    stego, png, message, 75, 100, "1.0.0.1", 10,
+                    stego, png, message, 75, 100, "1.1.0.0", 10,
                     SamplingGeometryMode.ALL_GEOMATRY, SamplingGeometry.JPEG_444);
         }
         Files.writeString(VerifiedOutputManifest.sidecarFor(stego), manifest);
         Files.write(message, new byte[]{4, 5, 0});
         assert !VerifiedOutputManifest.matches(
-                stego, png, message, 75, 100, "1.0.0.1", 10,
+                stego, png, message, 75, 100, "1.1.0.0", 10,
                 SamplingGeometryMode.ALL_GEOMATRY,
                 SamplingGeometry.JPEG_444);
         System.out.println("VerifiedOutputManifestSelfTest: ALL TESTS PASSED");

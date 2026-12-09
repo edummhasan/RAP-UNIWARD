@@ -641,7 +641,7 @@ public final class MethodologyConformanceSelfTest {
                 message, "audit".getBytes(StandardCharsets.UTF_8));
         String runId = "selftest-" + System.nanoTime();
         Path audit = RunAuditWriter.writeFailure(
-                runId, "1.0.0.1",
+                runId, "1.1.0.0",
                 "2026-07-24T00:00:00Z",
                 png, message,
                 ThreeStateEmbeddingEngine.Profile.BOUNDED,

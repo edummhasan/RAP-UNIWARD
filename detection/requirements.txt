@@ -1,0 +1,8 @@
+# Tested with Python 3.13 on Ubuntu 24.04 (8 December 2026).
+numpy>=2.0
+scipy>=1.13
+pandas>=2.2
+scikit-learn>=1.5
+jpeglib==1.0.2
+conseal==2026.11
+sealwatch==2026.6
