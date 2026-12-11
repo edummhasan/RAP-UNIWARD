@@ -36,6 +36,19 @@ Useful extras: `STAGES=setup,embed,verify,numbers,package` (no detection),
 embedding batch). Each lot keeps a `run_summary.txt` with the exit status of every stage; the
 run's log is `$WORK/logs/run_v1.1.0.0_<time>.log`.
 
+**Using the repository's own folders** (all four are ignored by Git, so results never end up in a
+commit): images in `input/`, messages in `msg/` (`.msg` files, taken in name order: lot 1 = the
+first five), results in `results/`, logs in `logs/`:
+
+```bash
+scripts/lot.sh run 1 PNG_DIR=input MSG_SOURCE=msg WORK=results LOG_DIR=logs \
+    LOT_CPU_CORES=0-29 LOT_GEOMETRIES=ALL_GEOMETRY VERIFY_WORKERS=15 DET_WORKERS=15 LOT_NICE=5
+```
+
+Results then go to `results/message_lot_1/` and `results/packages/`, the run log to `logs/`, and the
+lot's embedding and detection logs to `logs/message_lot_1/` (also copied into the package). Put
+the same settings in `config/lot.env` and `run-status` / `run-stop` need no arguments.
+
 The sections below describe the stages one by one; they are what `run` calls.
 
 ## 1. One time
@@ -147,8 +160,9 @@ $WORK/message_lot_1/
   verification/        SUMMARY.md, extraction_check.csv, wrong_key_control.csv
   paper_numbers/  paper_numbers_thesis_same_messages/
   detection/           results/, manifest/ (+ scratch: features/, jpegs/, tmp/)
-  logs/embedding/  logs/detection/
+  logs/embedding/  logs/detection/   (in $LOG_DIR/message_lot_1/ when LOG_DIR is set)
 $WORK/packages/RAP-UNIWARD-1.1.0.0_message_lot_1.zip
+$WORK/logs/ or $LOG_DIR/   run_v1.1.0.0_<time>.log of each 'run'
 ```
 
 The package holds everything except the stego JPEGs (`PACKAGE_STEGO=true` adds them; about 124,250

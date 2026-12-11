@@ -80,3 +80,9 @@ detection and package for one or more lots (`1`, `1,2,3`, `1-3`) in one backgrou
 Settings can be given as `NAME=value` arguments to every lot.sh command; without
 `config/lot.env` the example's defaults apply. Batch status checks now read the whole status
 output: a reader that stopped after the first line made the status tool fail under `pipefail`.
+
+### Log folder and repository folders (11 December 2026)
+
+`LOG_DIR` puts the run logs in one folder and each lot's embedding and detection logs in
+`LOG_DIR/message_lot_X/` (the package still contains them). `PNG_DIR`, `MSG_SOURCE`, `WORK` and
+`LOG_DIR` may be given as folders inside the repository (`input`, `msg`, `results`, `logs`).

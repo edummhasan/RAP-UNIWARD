@@ -51,7 +51,7 @@ OVERRIDABLE=(RESUME FORCE LOT_MSGS LOT_GEOMETRIES LOT_CPU_CORES LOT_JAVA_HEAP LO
   LOT_MEMORY_LIMIT_PERCENT VERIFY_SAMPLE VERIFY_WORKERS VERIFY_JAVA_HEAP WRONG_KEY_CONTROLS
   DET_WORKERS DET_JAVA_HEAP DET_CLASSIFY_WORKERS DET_GEOMETRIES DET_QFS DET_PILOT DET_MIN_IMAGES
   DET_SPLITS PACKAGE_STEGO PNG_DIR WORK KEYS_FILE RAPDET_VENV MSG_SOURCE LOT_SIZE
-  STAGES POLL_SECONDS REDO_DETECT)
+  STAGES POLL_SECONDS REDO_DETECT LOG_DIR)
 for kv in "$@"; do
   [[ "$kv" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || die "unexpected argument '$kv': give settings as NAME=value"
   [[ " ${OVERRIDABLE[*]} " == *" ${BASH_REMATCH[1]} "* ]] || die "unknown setting ${BASH_REMATCH[1]} (see config/lot.env.example)"
@@ -64,7 +64,13 @@ if [[ -f "$SETTINGS" ]]; then source "$SETTINGS"; else source config/lot.env.exa
 for v in "${!GIVEN[@]}"; do printf -v "$v" '%s' "${GIVEN[$v]}"; export "$v"; done
 : "${PNG_DIR:?set PNG_DIR in $SETTINGS}" "${WORK:?set WORK in $SETTINGS}"
 MSG_SOURCE="${MSG_SOURCE:-$ROOT/dataset/messages}"
+# Folder names without a leading / are inside the repository: PNG_DIR=input MSG_SOURCE=msg WORK=results LOG_DIR=logs
 [[ "$MSG_SOURCE" = /* ]] || MSG_SOURCE="$ROOT/$MSG_SOURCE"
+[[ "$PNG_DIR" = /* ]] || PNG_DIR="$ROOT/$PNG_DIR"
+[[ "$WORK" = /* ]] || WORK="$ROOT/$WORK"
+# Logs: by default in $WORK/logs (the run) and $WORK/message_lot_X/logs (each lot); with LOG_DIR set,
+# in $LOG_DIR (the run) and $LOG_DIR/message_lot_X (each lot).
+if [[ -n "${LOG_DIR:-}" ]]; then [[ "$LOG_DIR" = /* ]] || LOG_DIR="$ROOT/$LOG_DIR"; RUN_LOGS="$LOG_DIR"; else RUN_LOGS="$RUN_LOGS"; fi
 LOT_SIZE="${LOT_SIZE:-5}"
 LOT_GEOMETRIES="${LOT_GEOMETRIES:-ALL_GEOMETRY}"
 KEYS_FILE="${KEYS_FILE:-$HOME/rap-keys/keys.env}"
@@ -139,6 +145,7 @@ need_lot() {
   [[ "$LOT" =~ ^[1-9][0-9]*$ ]] || die "give the lot number, e.g. scripts/lot.sh $CMD 1"
   NAME="message_lot_$LOT"
   LOT_DIR="$WORK/$NAME"
+  if [[ -n "${LOG_DIR:-}" ]]; then LOT_LOGS="$LOG_DIR/$NAME"; else LOT_LOGS="$LOT_DIR/logs"; fi
 }
 need_setup() { need_lot; [[ -f "$LOT_DIR/lot.info" ]] || die "$NAME is not set up: scripts/lot.sh setup $LOT"; }
 need_keys() {
@@ -149,7 +156,7 @@ need_keys() {
 }
 need_python() { [[ -x "$PY" ]] || die "Python environment $RAPDET_VENV missing: scripts/lot.sh prepare"; }
 batch_env() {
-  export CONTROL_DIR="$LOT_DIR/logs/embedding"
+  export CONTROL_DIR="$LOT_LOGS/embedding"
   export INPUT_DIR="$PNG_DIR" MSG_DIR="$LOT_DIR/messages" OUTPUT_DIR="$LOT_DIR/stego"
   export RAP_REPORT_DIR="$LOT_DIR/records" GEOMETRIES="$(sed -n 's/^geometries=//p' "$LOT_DIR/lot.info")"
   export CPU_AFFINITY="$CORES_LIST" CPU_SLOTS="$NCORES" CARRIER_PARALLELISM="$NCORES"
@@ -195,7 +202,7 @@ EOF
 stamp() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 record() { echo "$(date '+%Y-%m-%d %H:%M:%S')  $1  $2" >> "$LOT_DIR/run_summary.txt"; }
 run_embed_stage() {
-  export CONTROL_DIR="$LOT_DIR/logs/embedding"
+  export CONTROL_DIR="$LOT_LOGS/embedding"
   local total done_n resume log
   total=$(sed -n 's/^conditions=//p' "$LOT_DIR/lot.info")
   done_n=$(conditions_done)
@@ -257,17 +264,17 @@ run)
     [[ " setup embed verify numbers detect package " == *" $s "* ]] || die "unknown stage '$s' in STAGES"
   done
   [[ -d "$PNG_DIR" ]] || die "PNG_DIR=$PNG_DIR does not exist (set it in $SETTINGS or as PNG_DIR=...)"
-  mkdir -p "$WORK/logs"
-  pidf="$WORK/logs/run.pid"
+  mkdir -p "$RUN_LOGS"
+  pidf="$RUN_LOGS/run.pid"
   pid_alive "$pidf" && die "a run is already going in $WORK (pid $(<"$pidf")): scripts/lot.sh run-status"
-  log="$WORK/logs/run_v${VERSION}_$(date +%Y%m%d_%H%M%S).log"
+  log="$RUN_LOGS/run_v${VERSION}_$(date +%Y%m%d_%H%M%S).log"
   { echo "lots: ${lots[*]}"; echo "stages: $stages"; echo "PNG_DIR=$PNG_DIR"; echo "WORK=$WORK"
     for v in "${!GIVEN[@]}"; do echo "given: $v=${GIVEN[$v]}"; done
     "$SELF" resources; echo; } > "$log" 2>&1
   RUN_STAGES="$stages" setsid nohup "$SELF" _run "$LOT" >> "$log" 2>&1 < /dev/null &
   echo $! > "$pidf"
-  echo "$log" > "$WORK/logs/run.current"
-  printf '%s\n' "${lots[@]}" > "$WORK/logs/run.lots"
+  echo "$log" > "$RUN_LOGS/run.current"
+  printf '%s\n' "${lots[@]}" > "$RUN_LOGS/run.lots"
   echo "run started (pid $!): lots ${lots[*]}; stages $stages"
   echo "log: $log"
   echo "watch: scripts/lot.sh run-status     stop: scripts/lot.sh run-stop     continue later: the same run command"
@@ -289,9 +296,9 @@ _run)  # the background job started by 'run'
   ;;
 
 run-status)
-  pidf="$WORK/logs/run.pid"
+  pidf="$RUN_LOGS/run.pid"
   if pid_alive "$pidf"; then echo "RUNNING pid=$(<"$pidf")"; else echo STOPPED; fi
-  log="$(cat "$WORK/logs/run.current" 2>/dev/null || true)"
+  log="$(cat "$RUN_LOGS/run.current" 2>/dev/null || true)"
   [[ -n "$log" && -f "$log" ]] || exit 0
   echo "log=$log"
   echo "-- stages"; grep -E '^\[[0-9-]+ [0-9:]+\] (lot [0-9]+: .* (started|finished)|RUN )' "$log" | tail -n 12 || true
@@ -299,7 +306,7 @@ run-status)
   ;;
 
 run-stop)
-  pidf="$WORK/logs/run.pid"
+  pidf="$RUN_LOGS/run.pid"
   if pid_alive "$pidf"; then
     kill -TERM -- "-$(<"$pidf")" 2>/dev/null || kill -TERM "$(<"$pidf")" || true
     echo "run stopped (pid $(<"$pidf"))"
@@ -307,14 +314,14 @@ run-stop)
     echo "no run going"
   fi
   # only the lots of the last 'run'; other lots' batches keep going
-  for L in $(cat "$WORK/logs/run.lots" 2>/dev/null || true); do
-    d="$WORK/message_lot_$L"
-    [[ -d "$d" ]] || continue
-    if CONTROL_DIR="$d/logs/embedding" batch_running; then
-      CONTROL_DIR="$d/logs/embedding" scripts/background.sh stop && echo "stopped the embedding batch of $(basename "$d")"
+  for L in $(cat "$RUN_LOGS/run.lots" 2>/dev/null || true); do
+    LOT="$L"; need_lot
+    [[ -d "$LOT_DIR" ]] || continue
+    if CONTROL_DIR="$LOT_LOGS/embedding" batch_running; then
+      CONTROL_DIR="$LOT_LOGS/embedding" scripts/background.sh stop && echo "stopped the embedding batch of $NAME"
     fi
-    dp="$d/logs/detection/detection.pid"
-    if pid_alive "$dp"; then kill -TERM -- "-$(<"$dp")" 2>/dev/null || true; echo "stopped the detection of $(basename "$d")"; fi
+    dp="$LOT_LOGS/detection/detection.pid"
+    if pid_alive "$dp"; then kill -TERM -- "-$(<"$dp")" 2>/dev/null || true; echo "stopped the detection of $NAME"; fi
   done
   echo "continue later with the same 'scripts/lot.sh run ...' command"
   ;;
@@ -378,7 +385,7 @@ setup)
   npng=$(find "$PNG_DIR" -maxdepth 1 -name '*.png' | wc -l)
   (( npng > 0 )) || die "no .png files directly in PNG_DIR=$PNG_DIR"
   if [[ "$LOT_GEOMETRIES" == ALL_GEOMETRY ]]; then ngeo=7; else ngeo=$(tr ',' '\n' <<< "$LOT_GEOMETRIES" | grep -c .); fi
-  mkdir -p "$LOT_DIR"/{messages,stego,records,logs,verification}
+  mkdir -p "$LOT_DIR"/{messages,stego,records,verification} "$LOT_LOGS"
   for id in "${ids[@]}"; do cp -p "$MSG_SOURCE/$id.msg" "$LOT_DIR/messages/"; done
   python3 - "$LOT_DIR/messages" "$ROOT/dataset/messages/expected_messages.csv" <<'EOF'
 import csv, hashlib, sys
@@ -438,13 +445,13 @@ embed)
   ;;
 
 embed-status|embed-tail|embed-stop)
-  need_setup; export CONTROL_DIR="$LOT_DIR/logs/embedding"
+  need_setup; export CONTROL_DIR="$LOT_LOGS/embedding"
   scripts/background.sh "${CMD#embed-}"
   ;;
 
 verify)
   need_setup; need_keys
-  export CONTROL_DIR="$LOT_DIR/logs/embedding"
+  export CONTROL_DIR="$LOT_LOGS/embedding"
   if batch_running; then
     echo "note: the embedding batch of $NAME is still running; checking the outputs written so far"
   fi
@@ -504,11 +511,11 @@ EOF
 
 detect)
   need_setup; need_python; study_resources
-  mkdir -p "$LOT_DIR/logs/detection"
-  pidf="$LOT_DIR/logs/detection/detection.pid"
+  mkdir -p "$LOT_LOGS/detection"
+  pidf="$LOT_LOGS/detection/detection.pid"
   pid_alive "$pidf" && die "detection of $NAME is already running (pid $(<"$pidf"))"
   memory_guard "detection" "$DET_MB"
-  log="$LOT_DIR/logs/detection/detection_v${VERSION}_$(date +%Y%m%d_%H%M%S).log"
+  log="$LOT_LOGS/detection/detection_v${VERSION}_$(date +%Y%m%d_%H%M%S).log"
   setsid nohup "$SELF" _detect "$LOT" > "$log" 2>&1 < /dev/null &
   echo $! > "$pidf"
   echo "$NAME: detection started (pid $!; cores $CORES_LIST, $DET_WORKERS workers, Java heap $DET_JAVA_HEAP each)"
@@ -530,7 +537,7 @@ _detect)  # detection pipeline, classifiers and report in the foreground (used b
 
 detect-status|detect-stop)
   need_setup
-  pidf="$LOT_DIR/logs/detection/detection.pid"
+  pidf="$LOT_LOGS/detection/detection.pid"
   if [[ "$CMD" == detect-stop ]]; then
     if pid_alive "$pidf"; then
       kill -TERM -- "-$(<"$pidf")" 2>/dev/null || kill -TERM "$(<"$pidf")"
@@ -540,7 +547,7 @@ detect-status|detect-stop)
     fi
   else
     if pid_alive "$pidf"; then echo "RUNNING pid=$(<"$pidf")"; else echo STOPPED; fi
-    log="$(ls -t "$LOT_DIR"/logs/detection/detection_*.log 2>/dev/null | head -1 || true)"
+    log="$(ls -t "$LOT_LOGS"/detection/detection_*.log 2>/dev/null | head -1 || true)"
     [[ -n "$log" ]] && { echo "log=$log"; tail -n 5 "$log"; }
   fi
   ;;
@@ -549,10 +556,11 @@ package)
   need_setup
   mkdir -p "$WORK/packages"
   zipf="$WORK/packages/RAP-UNIWARD-${VERSION}_${NAME}.zip"
-  python3 - "$LOT_DIR" "$zipf" "${PACKAGE_STEGO:-false}" "$VERSION" <<'EOF'
+  python3 - "$LOT_DIR" "$zipf" "${PACKAGE_STEGO:-false}" "$VERSION" "$LOT_LOGS" <<'EOF'
 import datetime, hashlib, sys, zipfile
 from pathlib import Path
 lot, zipf, stego, version = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] == "true", sys.argv[4]
+logs = Path(sys.argv[5])
 skip_dirs = {"tmp", "features", "jpegs"}           # detection scratch: large and rebuilt on demand
 files = []
 for p in sorted(lot.rglob("*")):
@@ -566,6 +574,10 @@ for p in sorted(lot.rglob("*")):
     if rel.parts[0] == "stego" and p.name.endswith(".jpg") and not stego:
         continue
     files.append((p, rel))
+if logs.is_dir() and lot not in logs.parents:     # LOG_DIR outside the lot folder: add as logs/
+    for p in sorted(logs.rglob("*")):
+        if p.is_file() and not p.name.endswith((".lock", ".pid")) and p.name != "state.json":
+            files.append((p, Path("logs") / p.relative_to(logs)))
 sums = []
 for p, rel in files:
     h = hashlib.sha256()
@@ -602,7 +614,7 @@ status)
   need_setup
   echo "== $NAME  ($LOT_DIR)"
   sed -n 's/^\(messages\|png_count\|geometries\|conditions\|created_utc\)=/  \1: /p' "$LOT_DIR/lot.info"
-  export CONTROL_DIR="$LOT_DIR/logs/embedding"
+  export CONTROL_DIR="$LOT_LOGS/embedding"
   echo "  embedding: $(batch_status | head -1)"
   if [[ -f "$LOT_DIR/records/audit_final_qf.csv" ]]; then
     python3 - "$LOT_DIR/records/audit_final_qf.csv" <<'EOF'
@@ -616,7 +628,7 @@ c = Counter(last.values())
 print("  conditions done: %d (%s)" % (len(last), ", ".join(f"{k} {v}" for k, v in sorted(c.items()))))
 EOF
   fi
-  pidf="$LOT_DIR/logs/detection/detection.pid"
+  pidf="$LOT_LOGS/detection/detection.pid"
   pid_alive "$pidf" && echo "  detection: RUNNING (pid $(<"$pidf"))" || echo "  detection: not running"
   for s in verification/SUMMARY.md paper_numbers/SUMMARY.md detection/results/REPORT_v$VERSION.md; do
     [[ -f "$LOT_DIR/$s" ]] && echo "  done: $s" || echo "  not yet: $s"
