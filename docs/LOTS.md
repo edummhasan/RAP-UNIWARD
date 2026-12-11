@@ -149,6 +149,27 @@ needs no keys). Several machines can share one lot's embedding with `PAIR_MODULO
   RAP-UNIWARD against J-UNIWARD, UERD, SI-UNIWARD and band-restricted J-UNIWARD at equal payload;
   one detector per geometry. Report: `detection/results/REPORT_v1.1.0.0.md`.
 
+## 4a. Deleting the stego JPEGs when a lot is finished
+
+The stego JPEGs (124,250 per lot) are the only large files left once a lot is done: the detection
+study deletes its own cover (reference) and stego JPEGs as soon as it has their features
+(`keep_jpegs: false`), and the embedder's temporary reference JPEGs go when the batch ends.
+
+```bash
+scripts/lot.sh cleanup 1 DRY_RUN=true      # what would be deleted, and how many GB
+scripts/lot.sh cleanup 1                   # delete
+# or as the last stage of a run:
+scripts/lot.sh run 1 STAGES=setup,embed,verify,numbers,detect,package,cleanup
+```
+
+`cleanup` deletes nothing unless the embedding is complete and not running, the extraction check
+is newer than the last embedding and found no failure, the paper tables exist, the detection
+report exists (if the lot has a detection folder) and the package exists. It then deletes
+`stego/*.jpg` and any leftovers in `detection/jpegs/`, `detection/tmp/` and `cache/`, keeps the
+`.verified` files, the audit (with every stego file's SHA-256) and all results, writes
+`CLEANED.txt` and `cleanup_deleted.csv`, and rebuilds the package so it contains that record.
+Afterwards `embed` and `verify` refuse to run on that lot. `FORCE_CLEANUP=true` skips the checks.
+
 ## 5. Folder and package
 
 ```

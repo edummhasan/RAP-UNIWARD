@@ -86,3 +86,11 @@ output: a reader that stopped after the first line made the status tool fail und
 `LOG_DIR` puts the run logs in one folder and each lot's embedding and detection logs in
 `LOG_DIR/message_lot_X/` (the package still contains them). `PNG_DIR`, `MSG_SOURCE`, `WORK` and
 `LOG_DIR` may be given as folders inside the repository (`input`, `msg`, `results`, `logs`).
+
+### Cleanup stage (11 December 2026)
+
+`scripts/lot.sh cleanup X` (or `cleanup` as the last of `STAGES`) deletes a finished lot's stego
+JPEGs and scratch files after checking that embedding, extraction check, tables, detection report
+and package are complete; it keeps the `.verified` files, the audit and a list of what it deleted,
+and rebuilds the package. Fixed: without `LOG_DIR`, the run log folder was never set
+("RUN_LOGS: unbound variable"), a slip in the LOG_DIR change.

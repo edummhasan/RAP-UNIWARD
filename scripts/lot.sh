@@ -3,7 +3,8 @@
 #
 # One call does everything in one background job (settings as NAME=value after the lots):
 #   scripts/lot.sh run LOTS [NAME=value ...]   LOTS: 1 | 1,2,3 | 1-3. Stages, in order, for each lot:
-#                                          setup, embed, verify, numbers, detect, package (STAGES=...).
+#                                          setup, embed, verify, numbers, detect, package (STAGES=...);
+#                                          add cleanup to STAGES to delete the stego JPEGs at the end.
 #                                          Run it again to continue: finished stages are kept.
 #   scripts/lot.sh run-status              RUNNING or STOPPED, the stage of each lot, the last log lines
 #   scripts/lot.sh run-stop                stop the run, with its embedding batch and detection
@@ -21,6 +22,8 @@
 #   scripts/lot.sh detect        X         full detection study in the background: pipeline, classify, report
 #   scripts/lot.sh detect-status X         RUNNING or STOPPED, and the last log lines   (also: detect-stop)
 #   scripts/lot.sh package       X         zip the lot's results as RAP-UNIWARD-<VERSION>_message_lot_X.zip
+#   scripts/lot.sh cleanup       X         delete the lot's stego JPEGs once every stage has succeeded
+#                                          (DRY_RUN=true lists them first; FORCE_CLEANUP=true skips the checks)
 #   scripts/lot.sh status        X         one-screen overview of lot X
 #   scripts/lot.sh list                    all lots and their messages
 #
@@ -36,7 +39,7 @@ VERSION="$(<VERSION)"
 SETTINGS="${LOT_SETTINGS:-$ROOT/config/lot.env}"
 
 die() { echo "lot.sh: $*" >&2; exit 2; }
-usage() { sed -n '2,32p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,35p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 [[ $# -ge 1 ]] || usage 2
 CMD="$1"; shift
@@ -51,7 +54,7 @@ OVERRIDABLE=(RESUME FORCE LOT_MSGS LOT_GEOMETRIES LOT_CPU_CORES LOT_JAVA_HEAP LO
   LOT_MEMORY_LIMIT_PERCENT VERIFY_SAMPLE VERIFY_WORKERS VERIFY_JAVA_HEAP WRONG_KEY_CONTROLS
   DET_WORKERS DET_JAVA_HEAP DET_CLASSIFY_WORKERS DET_GEOMETRIES DET_QFS DET_PILOT DET_MIN_IMAGES
   DET_SPLITS PACKAGE_STEGO PNG_DIR WORK KEYS_FILE RAPDET_VENV MSG_SOURCE LOT_SIZE
-  STAGES POLL_SECONDS REDO_DETECT LOG_DIR)
+  STAGES POLL_SECONDS REDO_DETECT LOG_DIR DRY_RUN FORCE_CLEANUP)
 for kv in "$@"; do
   [[ "$kv" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || die "unexpected argument '$kv': give settings as NAME=value"
   [[ " ${OVERRIDABLE[*]} " == *" ${BASH_REMATCH[1]} "* ]] || die "unknown setting ${BASH_REMATCH[1]} (see config/lot.env.example)"
@@ -70,7 +73,7 @@ MSG_SOURCE="${MSG_SOURCE:-$ROOT/dataset/messages}"
 [[ "$WORK" = /* ]] || WORK="$ROOT/$WORK"
 # Logs: by default in $WORK/logs (the run) and $WORK/message_lot_X/logs (each lot); with LOG_DIR set,
 # in $LOG_DIR (the run) and $LOG_DIR/message_lot_X (each lot).
-if [[ -n "${LOG_DIR:-}" ]]; then [[ "$LOG_DIR" = /* ]] || LOG_DIR="$ROOT/$LOG_DIR"; RUN_LOGS="$LOG_DIR"; else RUN_LOGS="$RUN_LOGS"; fi
+if [[ -n "${LOG_DIR:-}" ]]; then [[ "$LOG_DIR" = /* ]] || LOG_DIR="$ROOT/$LOG_DIR"; RUN_LOGS="$LOG_DIR"; else RUN_LOGS="$WORK/logs"; fi
 LOT_SIZE="${LOT_SIZE:-5}"
 LOT_GEOMETRIES="${LOT_GEOMETRIES:-ALL_GEOMETRY}"
 KEYS_FILE="${KEYS_FILE:-$HOME/rap-keys/keys.env}"
@@ -230,7 +233,9 @@ run_one_lot() {  # all stages of one lot; returns 1 if the lot cannot go on
     case "$s" in
       setup)   "$SELF" setup "$LOT" || rc=$? ;;
       embed)   run_embed_stage || rc=$? ;;
-      verify)  "$SELF" verify "$LOT" || rc=$? ;;
+      verify)
+        if [[ -f "$LOT_DIR/CLEANED.txt" ]]; then echo "stego JPEGs already deleted by cleanup; the earlier check is kept"
+        else "$SELF" verify "$LOT" || rc=$?; fi ;;
       numbers) "$SELF" numbers "$LOT" || rc=$? ;;
       detect)
         if [[ -f "$LOT_DIR/detection/results/REPORT_v$VERSION.md" && "${REDO_DETECT:-false}" != true ]]; then
@@ -239,6 +244,7 @@ run_one_lot() {  # all stages of one lot; returns 1 if the lot cannot go on
           "$SELF" _detect "$LOT" || rc=$?
         fi ;;
       package) "$SELF" package "$LOT" || rc=$? ;;
+      cleanup) "$SELF" cleanup "$LOT" || rc=$? ;;
     esac
     [[ -d "$LOT_DIR" ]] && record "$s" "exit=$rc"
     stamp "lot $LOT: $s finished (exit $rc)"
@@ -261,7 +267,7 @@ run)
   [[ -z "${LOT_MSGS:-}" || ${#lots[@]} -eq 1 ]] || die "LOT_MSGS can only be given with one lot"
   stages="${STAGES:-setup,embed,verify,numbers,detect,package}"
   for s in ${stages//,/ }; do
-    [[ " setup embed verify numbers detect package " == *" $s "* ]] || die "unknown stage '$s' in STAGES"
+    [[ " setup embed verify numbers detect package cleanup " == *" $s "* ]] || die "unknown stage '$s' in STAGES"
   done
   [[ -d "$PNG_DIR" ]] || die "PNG_DIR=$PNG_DIR does not exist (set it in $SETTINGS or as PNG_DIR=...)"
   mkdir -p "$RUN_LOGS"
@@ -432,6 +438,7 @@ EOF
 
 embed)
   need_setup; need_keys; batch_env
+  [[ -f "$LOT_DIR/CLEANED.txt" ]] && die "$NAME: its stego JPEGs were deleted by cleanup ($(head -1 "$LOT_DIR/CLEANED.txt")); embedding it again would make new outputs - set up a new lot number instead"
   if [[ "${RESUME:-false}" != true ]] && [[ -n "$(find "$OUTPUT_DIR" -maxdepth 1 -name '*_stego.jpg' -print -quit)" ]]; then
     die "$NAME already has stego outputs; continue it with: RESUME=true scripts/lot.sh embed $LOT"
   fi
@@ -451,6 +458,7 @@ embed-status|embed-tail|embed-stop)
 
 verify)
   need_setup; need_keys
+  [[ -f "$LOT_DIR/CLEANED.txt" ]] && die "$NAME: its stego JPEGs were deleted by cleanup; verification/SUMMARY.md keeps the earlier check"
   export CONTROL_DIR="$LOT_LOGS/embedding"
   if batch_running; then
     echo "note: the embedding batch of $NAME is still running; checking the outputs written so far"
@@ -598,7 +606,9 @@ readme = [f"{lot.name} - RAP-UNIWARD {version} results package",
           "  paper_numbers_thesis_same_messages/  thesis numbers for the same messages",
           "  detection/results, detection/manifest  steganalysis results (scratch features and JPEGs left out)",
           "  logs/, study.json                    embedding and detection logs, detection settings",
-          "  SHA256SUMS                           hash of every file in this package", "",
+          "  SHA256SUMS                           hash of every file in this package",
+          "  CLEANED.txt, cleanup_deleted.csv     present when cleanup deleted the stego JPEGs (their",
+          "                                       SHA-256 stay in the audit and the .verified files)", "",
           "Summaries:"] + [f"  {s}" + ("" if (lot / s).is_file() else "   (not run yet)") for s in summaries] + [
           "", "The keys are not in this package. Keep the keys file safe: extraction needs it."]
 with zipfile.ZipFile(zipf, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
@@ -608,6 +618,83 @@ with zipfile.ZipFile(zipf, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
     z.writestr(f"{lot.name}/SHA256SUMS", "\n".join(sums) + "\n")
 print(f"{zipf}  ({len(files) + 2} files, {zipf.stat().st_size / 1e6:.1f} MB)")
 EOF
+  ;;
+
+cleanup)
+  need_setup
+  # 1. everything before must have succeeded
+  problems=()
+  total=$(sed -n 's/^conditions=//p' "$LOT_DIR/lot.info"); done_n=$(conditions_done)
+  (( done_n >= total )) || problems+=("embedding has $done_n of $total conditions")
+  CONTROL_DIR="$LOT_LOGS/embedding" batch_running && problems+=("the embedding batch is still running")
+  vs="$LOT_DIR/verification/SUMMARY.md"
+  if [[ -f "$LOT_DIR/CLEANED.txt" ]]; then
+    :
+  elif [[ ! -f "$vs" ]]; then problems+=("no extraction check (scripts/lot.sh verify $LOT)")
+  elif [[ "$LOT_DIR/records/audit_final_qf.csv" -nt "$vs" ]]; then problems+=("the extraction check is older than the last embedding")
+  elif ! python3 - "$LOT_DIR/verification" <<'EOF'
+import csv, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+bad = [r for r in csv.DictReader(open(d / "extraction_check.csv")) if r["result"] != "PASS"]
+bad += [r for r in csv.DictReader(open(d / "wrong_key_control.csv")) if not r["result"].startswith("REJECTED")]
+sys.exit(1 if bad else 0)
+EOF
+  then problems+=("the extraction check found failures (verification/SUMMARY.md)"); fi
+  [[ -f "$LOT_DIR/paper_numbers/SUMMARY.md" ]] || problems+=("no paper tables (scripts/lot.sh numbers $LOT)")
+  if [[ -d "$LOT_DIR/detection" ]]; then
+    [[ -f "$LOT_DIR/detection/results/REPORT_v$VERSION.md" ]] || problems+=("detection has no report yet")
+    pid_alive "$LOT_LOGS/detection/detection.pid" && problems+=("detection is still running")
+  fi
+  [[ -f "$WORK/packages/RAP-UNIWARD-${VERSION}_${NAME}.zip" ]] || problems+=("no package yet (scripts/lot.sh package $LOT)")
+  if (( ${#problems[@]} )); then
+    if [[ "${FORCE_CLEANUP:-false}" == true ]]; then
+      printf 'warning (FORCE_CLEANUP=true): %s\n' "${problems[@]}"
+    else
+      printf '%s: not deleting anything, because:\n' "$NAME"; printf '  - %s\n' "${problems[@]}"
+      exit 3
+    fi
+  fi
+  # 2. list (and with DRY_RUN=false delete) the JPEGs and scratch files
+  python3 - "$LOT_DIR" "${DRY_RUN:-false}" <<'EOF' || exit $?
+import csv, datetime, os, shutil, sys
+from pathlib import Path
+lot, dry = Path(sys.argv[1]), sys.argv[2] == "true"
+targets = [p for p in (lot / "stego").glob("*.jpg")]
+for sub in ("detection/jpegs", "detection/tmp", "cache"):
+    d = lot / sub
+    if d.is_dir():
+        targets += [p for p in d.rglob("*") if p.is_file()]
+size = sum(p.stat().st_size for p in targets)
+print(f"{lot.name}: {len(targets):,} files, {size / 1e9:.2f} GB "
+      f"(stego JPEGs: {sum(1 for p in targets if p.parent.name == 'stego'):,}; .verified files, audit and results are kept)")
+if dry:
+    for p in targets[:5]:
+        print("  e.g.", p.relative_to(lot))
+    print("DRY_RUN=true: nothing deleted"); sys.exit(0)
+if not targets:
+    print("nothing left to delete"); sys.exit(0)
+new = not (lot / "cleanup_deleted.csv").exists()
+with open(lot / "cleanup_deleted.csv", "a", newline="") as fh:
+    w = csv.writer(fh)
+    if new:
+        w.writerow(["path", "bytes", "deleted_utc"])
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for p in targets:
+        b = p.stat().st_size
+        p.unlink()
+        w.writerow([p.relative_to(lot).as_posix(), b, now])
+for sub in ("detection/jpegs", "detection/tmp", "cache"):
+    d = lot / sub
+    if d.is_dir():
+        shutil.rmtree(d, ignore_errors=True)
+with open(lot / "CLEANED.txt", "a") as fh:
+    fh.write(f"{now}: deleted {len(targets):,} files ({size / 1e9:.2f} GB) - stego JPEGs and scratch files. "
+             "Their SHA-256 values stay in records/audit_final_qf.csv and stego/*.verified; "
+             "the list is cleanup_deleted.csv.\n")
+print(f"deleted {len(targets):,} files, freed {size / 1e9:.2f} GB")
+EOF
+  [[ "${DRY_RUN:-false}" == true ]] || "$SELF" package "$LOT"
   ;;
 
 status)
@@ -635,6 +722,7 @@ EOF
   done
   zipf="$WORK/packages/RAP-UNIWARD-${VERSION}_${NAME}.zip"
   [[ -f "$zipf" ]] && echo "  package: $zipf" || true
+  [[ -f "$LOT_DIR/CLEANED.txt" ]] && echo "  stego JPEGs deleted: $(tail -1 "$LOT_DIR/CLEANED.txt" | cut -d: -f1-3)" || true
   [[ -f "$LOT_DIR/run_summary.txt" ]] && { echo "  last stages of 'run':"; tail -n 6 "$LOT_DIR/run_summary.txt" | sed 's/^/    /'; } || true
   ;;
 
