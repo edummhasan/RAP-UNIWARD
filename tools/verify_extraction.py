@@ -164,6 +164,18 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=20261210)
     ap.add_argument("--timeout", type=int, default=3600, help="seconds per extraction")
     ap.add_argument("--label", default="", help="name shown in SUMMARY.md, e.g. message_lot_1")
+    ap.add_argument("--follow", action="store_true",
+                    help="stream mode: one incremental pass over the verified records added to the "
+                         "audit since the last pass; every one is checked")
+    ap.add_argument("--delete-passed", action="store_true",
+                    help="with --follow: delete each stego JPEG once its check passed (failed ones "
+                         "are moved to stego_failed/)")
+    ap.add_argument("--control-every", type=int, default=1000,
+                    help="with --follow: wrong-key control on about 1 in N checked outputs")
+    ap.add_argument("--final", action="store_true",
+                    help="with --follow: last pass; adds the audit's status counts and sets the exit status")
+    ap.add_argument("--png-dir", type=Path,
+                    help="find each PNG as <png-dir>/<image id>.png instead of the audit's image_path")
     a = ap.parse_args(argv)
     missing = [k for k in KEYS if not os.environ.get(k)]
     if missing:
@@ -173,6 +185,8 @@ def main(argv=None) -> int:
     env = dict(os.environ)
     env.setdefault("JAVA_OPTS", "-Djava.awt.headless=true -Xmx2g")
     a.out.mkdir(parents=True, exist_ok=True)
+    if a.follow:
+        return follow_pass(a, env)
 
     rows = load_audit(a.audit)
     status = Counter(r["status"] for r in rows)
@@ -243,6 +257,136 @@ def main(argv=None) -> int:
     print("\n".join(lines[4:7]))
     print(f"written: {a.out / 'SUMMARY.md'}")
     return 1 if fails or accepted else 0
+
+
+# ---- stream mode ---------------------------------------------------------------------------------
+CHECK_FIELDS = ["image", "message", "geometry", "audit_qf", "completed_utc", "stego_path", "stego_sha_ok",
+                "exit_code", "recovered_geometry", "recovered_qf", "bytes_ok", "message_sha_ok", "seconds",
+                "result", "reason", "stego_after", "log_tail"]
+CONTROL_FIELDS = ["image", "message", "geometry", "wrong_key", "exit_code", "wrote_output", "seconds",
+                  "result", "log_tail"]
+
+
+def _append(path: Path, fields: list, rows: list) -> None:
+    new = not path.exists()
+    with open(path, "a", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields, restval="", extrasaction="ignore")
+        if new:
+            w.writeheader()
+        w.writerows(rows)
+
+
+def _read(path: Path) -> list:
+    if not path.exists():
+        return []
+    with open(path, newline="", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh))
+
+
+def follow_pass(a, env) -> int:
+    """Check every verified record the audit gained since the last pass (state in follow_state.json)."""
+    import io, json, shutil, zlib
+    state_path = a.out / "follow_state.json"
+    state = json.loads(state_path.read_text()) if state_path.exists() else {"offset": 0, "header": ""}
+    size = a.audit.stat().st_size
+    if size < state["offset"]:                       # audit replaced: start again (checked rows are skipped)
+        state = {"offset": 0, "header": ""}
+    with open(a.audit, "rb") as fh:
+        if state["offset"] == 0:
+            state["header"] = fh.readline().decode("utf-8")
+            start = fh.tell()
+        else:
+            fh.seek(state["offset"])
+            start = state["offset"]
+        data = fh.read()
+    cut = data.rfind(b"\n") + 1                     # complete lines only; the rest waits for the next pass
+    new_rows = [r for r in csv.DictReader(io.StringIO(state["header"] + data[:cut].decode("utf-8")))
+                if r.get("status") == "VERIFIED_SUCCESS"]
+    check_csv, ctrl_csv = a.out / "extraction_check.csv", a.out / "wrong_key_control.csv"
+    done = {(r["image"], r["message"], r["geometry"], r["completed_utc"]) for r in _read(check_csv)}
+    todo = [r for r in new_rows if (r["image_id_text"], r["message_id_text"], r["sampling_geometry"],
+                                    r.get("completed_utc", "")) not in done]
+
+    def task(row):
+        if a.png_dir:
+            p = a.png_dir / f"{row['image_id_text']}.png"
+            if p.is_file():
+                row = {**row, "image_path": str(p)}
+        res = check_one(row, env, a.timeout)
+        res["completed_utc"] = row.get("completed_utc", "")
+        ctrl = None
+        key = f"{row['image_id_text']}|{row['message_id_text']}|{row['sampling_geometry']}"
+        stego = Path(row["output_path"])
+        if a.control_every > 0 and zlib.crc32(key.encode()) % a.control_every == 0 and stego.is_file():
+            ctrl = control_one(row, env, KEYS[zlib.crc32(key.encode()) // a.control_every % 3], a.timeout)
+        res["stego_after"] = "kept"
+        if stego.is_file() and a.delete_passed:
+            if res["result"] == "PASS":
+                stego.unlink()
+                res["stego_after"] = "deleted"
+            else:
+                failed = stego.parent.parent / "stego_failed"
+                failed.mkdir(exist_ok=True)
+                shutil.move(str(stego), failed / stego.name)
+                res["stego_after"] = "moved to stego_failed/"
+        return res, ctrl
+
+    results, ctrls = [], []
+    if todo:
+        with cf.ThreadPoolExecutor(max_workers=a.workers) as pool:
+            for fut in cf.as_completed([pool.submit(task, r) for r in todo]):
+                res, ctrl = fut.result()
+                # record each check at once, so an interrupted pass never re-checks a deleted output
+                _append(check_csv, CHECK_FIELDS, [res])
+                results.append(res)
+                if ctrl:
+                    _append(ctrl_csv, CONTROL_FIELDS, [ctrl])
+                    ctrls.append(ctrl)
+    state["offset"] = start + cut
+    state_path.write_text(json.dumps(state))
+    fails = sum(r["result"] != "PASS" for r in results)
+    print(f"stream check: {len(todo)} new outputs checked, {fails} failed, {len(ctrls)} wrong-key controls",
+          flush=True)
+
+    # summary of everything checked so far (latest check per condition)
+    latest = {}
+    for r in _read(check_csv):
+        k = (r["image"], r["message"], r["geometry"])
+        if k not in latest or r["completed_utc"] >= latest[k]["completed_utc"]:
+            latest[k] = r
+    allc = _read(ctrl_csv)
+    bad = [r for r in latest.values() if r["result"] != "PASS"]
+    badc = [c for c in allc if not c["result"].startswith("REJECTED")]
+    per = defaultdict(Counter)
+    for r in latest.values():
+        per[r["geometry"]][r["result"]] += 1
+    lines = [f"# Extraction check{(' - ' + a.label) if a.label else ''} (stream mode)", "",
+             f"* Audit: `{a.audit}`; updated "
+             f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M} UTC"
+             + ("" if a.final else " (embedding still running)")]
+    if a.final:
+        status = Counter(r["status"] for r in load_audit(a.audit))
+        lines.append(f"* Conditions in audit: {sum(status.values())}; status counts: "
+                     + ", ".join(f"{k} {v}" for k, v in sorted(status.items())))
+    lines += [f"* Checked: every verified output, as it was written ({len(latest)} conditions)",
+              f"* **Passed: {len(latest) - len(bad)} / {len(latest)}**",
+              f"* **Wrong-key controls rejected by authentication: {len(allc) - len(badc)} / {len(allc)}** "
+              f"(about 1 in {a.control_every} outputs; encryption, XOR and STC key in turn)",
+              "* Passed outputs were deleted after their check" if a.delete_passed else "* Outputs kept",
+              "  (their SHA-256 stays in the audit and the .verified files); failed ones are in stego_failed/.",
+              "", "| Geometry | Checked | Passed | Failed |", "|---|---|---|---|"]
+    for g in sorted(per):
+        c = per[g]
+        lines.append(f"| {g} | {sum(c.values())} | {c['PASS']} | {sum(c.values()) - c['PASS']} |")
+    if bad:
+        lines += ["", "## Failures", ""] + [f"* {r['image']} / {r['message']} / {r['geometry']}: {r['reason']}"
+                                         for r in bad[:50]]
+    if badc:
+        lines += ["", "## Wrong-key controls not rejected by authentication", ""] + [
+            f"* {c['image']} / {c['message']} / {c['geometry']} with wrong {c['wrong_key']}: {c['result']}"
+            for c in badc]
+    (a.out / "SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return 1 if a.final and (bad or badc) else 0
 
 
 if __name__ == "__main__":

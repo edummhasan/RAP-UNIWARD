@@ -9,6 +9,8 @@
 #   scripts/lot.sh run-status              RUNNING or STOPPED, the stage of each lot, the last log lines
 #   scripts/lot.sh run-stop                stop the run, with its embedding batch and detection
 #   e.g. scripts/lot.sh run 1-3 PNG_DIR=/data/png WORK=/data/lots LOT_CPU_CORES=0-29 LOT_JAVA_HEAP=64g
+#   STREAM=true: while the batch embeds, every output is extracted independently as soon as it is
+#   written and deleted once it passed, so the disk holds only outputs not yet checked.
 #
 # Single stages:
 #   scripts/lot.sh prepare                 one time: keys file and Python environment
@@ -39,7 +41,7 @@ VERSION="$(<VERSION)"
 SETTINGS="${LOT_SETTINGS:-$ROOT/config/lot.env}"
 
 die() { echo "lot.sh: $*" >&2; exit 2; }
-usage() { sed -n '2,35p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,37p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 [[ $# -ge 1 ]] || usage 2
 CMD="$1"; shift
@@ -54,7 +56,7 @@ OVERRIDABLE=(RESUME FORCE LOT_MSGS LOT_GEOMETRIES LOT_CPU_CORES LOT_JAVA_HEAP LO
   LOT_MEMORY_LIMIT_PERCENT VERIFY_SAMPLE VERIFY_WORKERS VERIFY_JAVA_HEAP WRONG_KEY_CONTROLS
   DET_WORKERS DET_JAVA_HEAP DET_CLASSIFY_WORKERS DET_GEOMETRIES DET_QFS DET_PILOT DET_MIN_IMAGES
   DET_SPLITS PACKAGE_STEGO PNG_DIR WORK KEYS_FILE RAPDET_VENV MSG_SOURCE LOT_SIZE
-  STAGES POLL_SECONDS REDO_DETECT LOG_DIR DRY_RUN FORCE_CLEANUP)
+  STAGES POLL_SECONDS REDO_DETECT LOG_DIR DRY_RUN FORCE_CLEANUP STREAM STREAM_VERIFY_WORKERS CONTROL_EVERY CLEANUP_FEATURES)
 for kv in "$@"; do
   [[ "$kv" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || die "unexpected argument '$kv': give settings as NAME=value"
   [[ " ${OVERRIDABLE[*]} " == *" ${BASH_REMATCH[1]} "* ]] || die "unknown setting ${BASH_REMATCH[1]} (see config/lot.env.example)"
@@ -134,6 +136,10 @@ DET_JAVA_OPTS="-Djava.awt.headless=true -Xmx$DET_JAVA_HEAP $JVM_STABLE -XX:Activ
 EMBED_MB=$(( $(to_mb "$LOT_JAVA_HEAP") + JVM_OVERHEAD_MB ))
 VERIFY_MB=$(( VERIFY_WORKERS * ($(to_mb "$VERIFY_JAVA_HEAP") + JVM_OVERHEAD_MB) ))
 DET_MB=$(( DET_WORKERS * ($(to_mb "$DET_JAVA_HEAP") + JVM_OVERHEAD_MB + DET_PY_MB) ))
+STREAM="${STREAM:-false}"
+STREAM_VERIFY_WORKERS="${STREAM_VERIFY_WORKERS:-8}"
+STREAM_JAVA_OPTS="-Djava.awt.headless=true -Xmx$VERIFY_JAVA_HEAP -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError -XX:ActiveProcessorCount=1"
+STREAM_MB=$(( STREAM_VERIFY_WORKERS * ($(to_mb "$VERIFY_JAVA_HEAP") + JVM_OVERHEAD_MB) ))
 gb() { awk -v m="$1" 'BEGIN { printf "%.1f GB", m / 1024 }'; }
 memory_guard() {  # stage planned_mb
   local allowed=$(( MEM_AVAIL_MB * LIMIT_PCT / 100 ))
@@ -204,6 +210,60 @@ EOF
 }
 stamp() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 record() { echo "$(date '+%Y-%m-%d %H:%M:%S')  $1  $2" >> "$LOT_DIR/run_summary.txt"; }
+stream_pass() {  # one incremental extraction check of new outputs; "final" adds the totals
+  local final=() rc=0
+  [[ "${1:-}" == final ]] && final=(--final)
+  [[ -f "$LOT_DIR/records/audit_final_qf.csv" ]] || return 0
+  [[ -n "${RAP_ENC_KEY:-}" && -n "${RAP_XOR_KEY:-}" && -n "${RAP_STC_KEY:-}" ]] || need_keys
+  JAVA_OPTS="$STREAM_JAVA_OPTS" run_limited python3 tools/verify_extraction.py --follow --delete-passed \
+    --audit "$LOT_DIR/records/audit_final_qf.csv" --out "$LOT_DIR/verification" --png-dir "$PNG_DIR" \
+    --workers "$STREAM_VERIFY_WORKERS" --control-every "${CONTROL_EVERY:-1000}" --label "$NAME" \
+    "${final[@]}" || rc=$?
+  return $rc
+}
+pending_input() {  # PNG folder for the batch: PNG_DIR, or links to the images not yet finished
+  python3 - "$LOT_DIR" "$PNG_DIR" <<'EOF'
+import csv, shutil, sys
+from collections import defaultdict
+from pathlib import Path
+lot, png = Path(sys.argv[1]), Path(sys.argv[2])
+info = dict(l.split("=", 1) for l in (lot / "lot.info").read_text().splitlines() if "=" in l)
+per_image = int(info["conditions"]) // int(info["png_count"])
+done = defaultdict(set)
+audit = lot / "records" / "audit_final_qf.csv"
+if audit.exists():
+    csv.field_size_limit(sys.maxsize)
+    for r in csv.DictReader(open(audit, newline="", encoding="utf-8")):
+        done[r["image_id_text"]].add((r["message_id_text"], r["sampling_geometry"]))
+pngs = sorted(p for p in png.iterdir() if p.suffix.lower() == ".png")
+pending = [p for p in pngs if len(done.get(p.stem, ())) < per_image]
+# Half-finished images are embedded again in full. The batch refuses to overwrite a .verified file,
+# so move the old ones of those images aside (their audit records and checks stay).
+partial = {p.stem for p in pending if done.get(p.stem)}
+if partial:
+    import datetime
+    aside = lot / "stego_superseded" / datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    moved = 0
+    for r in csv.DictReader(open(audit, newline="", encoding="utf-8")):
+        if r["image_id_text"] in partial and r.get("output_path"):
+            for f in (Path(r["output_path"] + ".verified"), Path(r["output_path"])):
+                if f.exists():
+                    aside.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(f), aside / f.name)
+                    moved += 1
+    print(f"{len(partial)} half-finished image(s) will be embedded again; {moved} old file(s) moved to {aside}",
+          file=sys.stderr)
+if len(pending) == len(pngs):
+    print(png, len(pending))
+else:
+    d = lot / "input_pending"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir()
+    for p in pending:
+        (d / p.name).symlink_to(p.resolve())
+    print(d, len(pending))
+EOF
+}
 run_embed_stage() {
   export CONTROL_DIR="$LOT_LOGS/embedding"
   local total done_n resume log
@@ -214,13 +274,18 @@ run_embed_stage() {
     echo "the embedding batch of $NAME is already running; waiting for it"
   else
     resume=false
-    [[ -n "$(find "$LOT_DIR/stego" -maxdepth 1 -name '*_stego.jpg' -print -quit)" ]] && resume=true
+    [[ "$STREAM" != true && -n "$(find "$LOT_DIR/stego" -maxdepth 1 -name '*_stego.jpg' -print -quit)" ]] && resume=true
     RESUME=$resume "$SELF" embed "$LOT" || return $?
   fi
-  while batch_running; do sleep "${POLL_SECONDS:-60}"; done
+  if [[ "$STREAM" == true ]]; then
+    while batch_running; do stream_pass || true; sleep "${POLL_SECONDS:-60}"; done
+  else
+    while batch_running; do sleep "${POLL_SECONDS:-60}"; done
+  fi
   log="$(batch_status | sed -n 's/^log=//p')"
   [[ -n "$log" ]] && grep 'Final status' "$log" | tail -1 | sed 's/.*Final status/Final status/'  || true
   done_n=$(conditions_done)
+  if [[ "$STREAM" == true ]]; then stream_pass final || true; fi
   (( done_n >= total )) || { echo "embedding stopped after $done_n of $total conditions (log: $log)"; return 1; }
   echo "embedding finished: $done_n of $total conditions"
 }
@@ -235,6 +300,8 @@ run_one_lot() {  # all stages of one lot; returns 1 if the lot cannot go on
       embed)   run_embed_stage || rc=$? ;;
       verify)
         if [[ -f "$LOT_DIR/CLEANED.txt" ]]; then echo "stego JPEGs already deleted by cleanup; the earlier check is kept"
+        elif [[ "$STREAM" == true ]]; then echo "stream mode: every output was checked during embedding"
+          stream_pass final || rc=$?
         else "$SELF" verify "$LOT" || rc=$?; fi ;;
       numbers) "$SELF" numbers "$LOT" || rc=$? ;;
       detect)
@@ -357,7 +424,9 @@ resources)
   printf '%-11s %-52s %s\n' embedding "1 Java, heap $LOT_JAVA_HEAP, $NCORES cores" "$(gb "$EMBED_MB")"
   printf '%-11s %-52s %s\n' verify "$VERIFY_WORKERS Java, heap $VERIFY_JAVA_HEAP, $(share "$VERIFY_WORKERS") core(s) each" "$(gb "$VERIFY_MB")"
   printf '%-11s %-52s %s\n' detection "$DET_WORKERS workers, Java heap $DET_JAVA_HEAP + Python, $(share "$DET_WORKERS") core(s) each" "$(gb "$DET_MB")"
+  [[ "$STREAM" == true ]] && printf '%-11s %-52s %s\n' "+ stream" "$STREAM_VERIFY_WORKERS Java extractions beside the embedding, heap $VERIFY_JAVA_HEAP" "$(gb "$STREAM_MB")"
   echo
+  [[ "$STREAM" == true ]] && EMBED_MB=$(( EMBED_MB + STREAM_MB ))
   for s in "embedding $EMBED_MB" "verify $VERIFY_MB" "detection $DET_MB"; do
     set -- $s; (( $2 <= allowed )) && echo "  $1: fits" || echo "  $1: TOO MUCH - lower its heap or workers"
   done
@@ -439,12 +508,26 @@ EOF
 embed)
   need_setup; need_keys; batch_env
   [[ -f "$LOT_DIR/CLEANED.txt" ]] && die "$NAME: its stego JPEGs were deleted by cleanup ($(head -1 "$LOT_DIR/CLEANED.txt")); embedding it again would make new outputs - set up a new lot number instead"
-  if [[ "${RESUME:-false}" != true ]] && [[ -n "$(find "$OUTPUT_DIR" -maxdepth 1 -name '*_stego.jpg' -print -quit)" ]]; then
+  if [[ "$STREAM" == true ]]; then
+    # check (and delete) what an earlier batch left, set aside unrecorded outputs, feed only unfinished images
+    stream_pass final >/dev/null || true
+    if [[ -n "$(find "$OUTPUT_DIR" -maxdepth 1 -name '*_stego.jpg' -print -quit)" ]]; then
+      orphan="$LOT_DIR/stego_unrecorded/$(date +%Y%m%d_%H%M%S)"; mkdir -p "$orphan"
+      find "$OUTPUT_DIR" -maxdepth 1 -name '*_stego.jpg' -exec mv -t "$orphan" {} +
+      echo "outputs without an audit record (interrupted batch) moved to $orphan"
+    fi
+    read -r INPUT_DIR npending < <(pending_input)
+    export INPUT_DIR RESUME=false
+    (( npending > 0 )) || { echo "$NAME: every image is finished"; exit 0; }
+    echo "$NAME: stream mode, $npending images to embed; each output is checked and then deleted"
+    memory_guard "embedding + stream check" "$(( EMBED_MB + STREAM_MB ))"
+  elif [[ "${RESUME:-false}" != true ]] && [[ -n "$(find "$OUTPUT_DIR" -maxdepth 1 -name '*_stego.jpg' -print -quit)" ]]; then
     die "$NAME already has stego outputs; continue it with: RESUME=true scripts/lot.sh embed $LOT"
   fi
-  memory_guard "embedding" "$EMBED_MB"
+  [[ "$STREAM" == true ]] || memory_guard "embedding" "$EMBED_MB"
   mkdir -p "$RAP_PREPARED_CACHE_DIR"
   export RESUME="${RESUME:-false}"
+  [[ "$STREAM" == true ]] && export RESUME=false
   export MANIFEST="$RAP_REPORT_DIR/batch_manifests/batch_v${VERSION}_${NAME}_$(date +%Y%m%d_%H%M%S).csv"
   echo "$NAME: embedding $(sed -n 's/^conditions=//p' "$LOT_DIR/lot.info") conditions (resume=$RESUME)"
   echo "  cores $CORES_LIST ($NCORES), heap $LOT_JAVA_HEAP, nice $LOT_NICE"
@@ -459,6 +542,11 @@ embed-status|embed-tail|embed-stop)
 verify)
   need_setup; need_keys
   [[ -f "$LOT_DIR/CLEANED.txt" ]] && die "$NAME: its stego JPEGs were deleted by cleanup; verification/SUMMARY.md keeps the earlier check"
+  if [[ "$STREAM" == true ]]; then   # follow the batch until it stops, then a last pass
+    export CONTROL_DIR="$LOT_LOGS/embedding"
+    while batch_running; do stream_pass || true; sleep "${POLL_SECONDS:-60}"; done
+    stream_pass final; exit $?
+  fi
   export CONTROL_DIR="$LOT_LOGS/embedding"
   if batch_running; then
     echo "note: the embedding batch of $NAME is still running; checking the outputs written so far"
@@ -575,7 +663,7 @@ for p in sorted(lot.rglob("*")):
     rel = p.relative_to(lot)
     if not p.is_file() or p.name.endswith(".lock") or p.name in ("state.json", "detection.pid"):
         continue
-    if rel.parts[0] == "cache":
+    if rel.parts[0] in ("cache", "input_pending", "stego_unrecorded", "stego_superseded"):   # scratch
         continue
     if rel.parts[0] == "detection" and len(rel.parts) > 1 and rel.parts[1] in skip_dirs:
         continue
@@ -656,16 +744,19 @@ EOF
     fi
   fi
   # 2. list (and with DRY_RUN=false delete) the JPEGs and scratch files
-  python3 - "$LOT_DIR" "${DRY_RUN:-false}" <<'EOF' || exit $?
+  python3 - "$LOT_DIR" "${DRY_RUN:-false}" "${CLEANUP_FEATURES:-false}" <<'EOF' || exit $?
 import csv, datetime, os, shutil, sys
 from pathlib import Path
-lot, dry = Path(sys.argv[1]), sys.argv[2] == "true"
+lot, dry, features = Path(sys.argv[1]), sys.argv[2] == "true", sys.argv[3] == "true"
 targets = [p for p in (lot / "stego").glob("*.jpg")]
-for sub in ("detection/jpegs", "detection/tmp", "cache"):
+subs = ["detection/jpegs", "detection/tmp", "cache", "input_pending"]
+if features:   # detection features: only needed to retrain the detectors (rerun detection to rebuild)
+    subs.append("detection/features")
+for sub in subs:
     d = lot / sub
     if d.is_dir():
-        targets += [p for p in d.rglob("*") if p.is_file()]
-size = sum(p.stat().st_size for p in targets)
+        targets += [p for p in d.rglob("*") if p.is_symlink() or p.is_file()]   # links: only the link goes
+size = sum(p.lstat().st_size for p in targets)
 print(f"{lot.name}: {len(targets):,} files, {size / 1e9:.2f} GB "
       f"(stego JPEGs: {sum(1 for p in targets if p.parent.name == 'stego'):,}; .verified files, audit and results are kept)")
 if dry:
@@ -681,10 +772,10 @@ with open(lot / "cleanup_deleted.csv", "a", newline="") as fh:
         w.writerow(["path", "bytes", "deleted_utc"])
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     for p in targets:
-        b = p.stat().st_size
+        b = p.lstat().st_size
         p.unlink()
         w.writerow([p.relative_to(lot).as_posix(), b, now])
-for sub in ("detection/jpegs", "detection/tmp", "cache"):
+for sub in subs:
     d = lot / sub
     if d.is_dir():
         shutil.rmtree(d, ignore_errors=True)

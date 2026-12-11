@@ -149,7 +149,42 @@ needs no keys). Several machines can share one lot's embedding with `PAIR_MODULO
   RAP-UNIWARD against J-UNIWARD, UERD, SI-UNIWARD and band-restricted J-UNIWARD at equal payload;
   one detector per geometry. Report: `detection/results/REPORT_v1.1.0.0.md`.
 
-## 4a. Deleting the stego JPEGs when a lot is finished
+## 4a. Stream mode: check each output, then delete it (little disk space)
+
+```bash
+scripts/lot.sh run 1 STREAM=true STREAM_VERIFY_WORKERS=16 \
+    STAGES=setup,embed,verify,numbers,detect,package,cleanup CLEANUP_FEATURES=true
+```
+
+With `STREAM=true` the embedding batch runs as usual and, beside it, a checker looks at the audit
+every `POLL_SECONDS`. Each newly verified output is extracted independently (`run.sh extract` with
+only the PNG, the stego JPEG and the keys; hash, geometry, QF and bytes checked), then
+
+* deleted if it passed (its SHA-256 stays in the audit and its `.verified` file), or
+* moved to `stego_failed/` if it did not (kept for inspection; cleanup then refuses).
+
+About 1 in `CONTROL_EVERY` outputs also gets a wrong-key test before it is deleted. Every output is
+checked, not a sample; `verification/SUMMARY.md` is updated during the run. The disk holds only
+outputs not yet checked, so watch the run log's `stream check: N new outputs checked` lines and
+`find results/message_lot_1/stego -name '*.jpg' | wc -l`: if the number keeps growing, give the
+checker more workers.
+
+The batch cannot resume over deleted outputs, so after a stop `run` (or `embed`) gives the batch
+only the images that are not finished. An image that was half done is embedded again in full: its
+old `.verified` files go to `stego_superseded/` and its new records replace the old ones (same keys,
+same result; tables use the latest record). Outputs an interrupted batch wrote without an audit
+record go to `stego_unrecorded/`.
+
+Memory: the batch and the checker run together, so plan `LOT_JAVA_HEAP` + `STREAM_VERIFY_WORKERS` x
+(`VERIFY_JAVA_HEAP` + 0.5 GB); `scripts/lot.sh resources STREAM=true` shows it.
+
+Detection already works image by image: for each PNG it makes the cover and the stego images of
+all five methods, extracts their features and deletes those JPEGs at once. Only the features stay
+(about 16 GB per lot); `CLEANUP_FEATURES=true` deletes them in cleanup, after the report and
+package exist. The detectors themselves are trained and tested across all images, so P_E and AUC
+exist only once every image of the lot has its features.
+
+## 4b. Deleting the stego JPEGs when a lot is finished
 
 The stego JPEGs (124,250 per lot) are the only large files left once a lot is done: the detection
 study deletes its own cover (reference) and stego JPEGs as soon as it has their features

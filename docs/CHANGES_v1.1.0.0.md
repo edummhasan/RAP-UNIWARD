@@ -94,3 +94,12 @@ JPEGs and scratch files after checking that embedding, extraction check, tables,
 and package are complete; it keeps the `.verified` files, the audit and a list of what it deleted,
 and rebuilds the package. Fixed: without `LOG_DIR`, the run log folder was never set
 ("RUN_LOGS: unbound variable"), a slip in the LOG_DIR change.
+
+### Stream mode (11 December 2026)
+
+`STREAM=true`: a checker beside the embedding batch extracts every new output independently,
+deletes it once it passed (moves failures to `stego_failed/`) and runs wrong-key tests on about 1 in
+`CONTROL_EVERY`; after a stop the batch gets only unfinished images, half-finished ones are embedded
+again in full (old `.verified` files to `stego_superseded/`, because the batch refuses to overwrite
+them). `tools/verify_extraction.py --follow` does the incremental checks. `CLEANUP_FEATURES=true`
+lets cleanup delete the detection features. Cleanup removes links without touching their targets.
