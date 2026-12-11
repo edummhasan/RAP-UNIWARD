@@ -1,0 +1,637 @@
+#!/usr/bin/env bash
+# Message lots: run, check and package RAP-UNIWARD experiments one lot of messages at a time.
+#
+# One call does everything in one background job (settings as NAME=value after the lots):
+#   scripts/lot.sh run LOTS [NAME=value ...]   LOTS: 1 | 1,2,3 | 1-3. Stages, in order, for each lot:
+#                                          setup, embed, verify, numbers, detect, package (STAGES=...).
+#                                          Run it again to continue: finished stages are kept.
+#   scripts/lot.sh run-status              RUNNING or STOPPED, the stage of each lot, the last log lines
+#   scripts/lot.sh run-stop                stop the run, with its embedding batch and detection
+#   e.g. scripts/lot.sh run 1-3 PNG_DIR=/data/png WORK=/data/lots LOT_CPU_CORES=0-29 LOT_JAVA_HEAP=64g
+#
+# Single stages:
+#   scripts/lot.sh prepare                 one time: keys file and Python environment
+#   scripts/lot.sh resources               show the cores, memory and Java settings every stage will use
+#   scripts/lot.sh setup         X         make message lot X (its messages are fixed from then on)
+#   scripts/lot.sh embed         X         start the embedding batch in the background (RESUME=true to continue)
+#   scripts/lot.sh embed-status  X         RUNNING or STOPPED, and the log path   (also: embed-tail, embed-stop)
+#   scripts/lot.sh verify        X         independent extraction check + wrong-key controls
+#   scripts/lot.sh numbers       X         paper tables for the lot, and the thesis numbers for the same messages
+#   scripts/lot.sh detect-pilot  X         detection study on the first DET_PILOT images (foreground)
+#   scripts/lot.sh detect        X         full detection study in the background: pipeline, classify, report
+#   scripts/lot.sh detect-status X         RUNNING or STOPPED, and the last log lines   (also: detect-stop)
+#   scripts/lot.sh package       X         zip the lot's results as RAP-UNIWARD-<VERSION>_message_lot_X.zip
+#   scripts/lot.sh status        X         one-screen overview of lot X
+#   scripts/lot.sh list                    all lots and their messages
+#
+# Lot X uses messages (X-1)*LOT_SIZE+1 ... X*LOT_SIZE of MSG_SOURCE in name order, or the ids in
+# LOT_MSGS="001 002 ..." given at setup. Everything lot X produces is kept in $WORK/message_lot_X/.
+# Settings: config/lot.env (copy config/lot.env.example). The embedding always runs the thesis
+# configuration: balance profile B and the conformance QF search 75-100.
+set -Eeuo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+SELF="$ROOT/scripts/$(basename -- "${BASH_SOURCE[0]}")"
+cd "$ROOT"
+VERSION="$(<VERSION)"
+SETTINGS="${LOT_SETTINGS:-$ROOT/config/lot.env}"
+
+die() { echo "lot.sh: $*" >&2; exit 2; }
+usage() { sed -n '2,32p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+[[ $# -ge 1 ]] || usage 2
+CMD="$1"; shift
+[[ "$CMD" == -h || "$CMD" == --help || "$CMD" == help ]] && usage 0
+LOT=""
+if [[ $# -gt 0 && "$1" != *=* ]]; then LOT="$1"; shift; fi
+
+# Settings: config/lot.env (or, without one, config/lot.env.example), on top of the batch's cache
+# settings (config/local.env, else cpu.env.example). NAME=value arguments and variables set in the
+# shell (RESUME=true scripts/lot.sh embed 1) win over both files and reach every stage of a run.
+OVERRIDABLE=(RESUME FORCE LOT_MSGS LOT_GEOMETRIES LOT_CPU_CORES LOT_JAVA_HEAP LOT_JAVA_OPTS_EXTRA LOT_NICE
+  LOT_MEMORY_LIMIT_PERCENT VERIFY_SAMPLE VERIFY_WORKERS VERIFY_JAVA_HEAP WRONG_KEY_CONTROLS
+  DET_WORKERS DET_JAVA_HEAP DET_CLASSIFY_WORKERS DET_GEOMETRIES DET_QFS DET_PILOT DET_MIN_IMAGES
+  DET_SPLITS PACKAGE_STEGO PNG_DIR WORK KEYS_FILE RAPDET_VENV MSG_SOURCE LOT_SIZE
+  STAGES POLL_SECONDS REDO_DETECT)
+for kv in "$@"; do
+  [[ "$kv" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || die "unexpected argument '$kv': give settings as NAME=value"
+  [[ " ${OVERRIDABLE[*]} " == *" ${BASH_REMATCH[1]} "* ]] || die "unknown setting ${BASH_REMATCH[1]} (see config/lot.env.example)"
+  export "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"
+done
+declare -A GIVEN=()
+for v in "${OVERRIDABLE[@]}"; do [[ -n "${!v+x}" ]] && GIVEN[$v]="${!v}"; done
+if [[ -f config/local.env ]]; then source config/local.env; else source config/cpu.env.example; fi
+if [[ -f "$SETTINGS" ]]; then source "$SETTINGS"; else source config/lot.env.example; fi
+for v in "${!GIVEN[@]}"; do printf -v "$v" '%s' "${GIVEN[$v]}"; export "$v"; done
+: "${PNG_DIR:?set PNG_DIR in $SETTINGS}" "${WORK:?set WORK in $SETTINGS}"
+MSG_SOURCE="${MSG_SOURCE:-$ROOT/dataset/messages}"
+[[ "$MSG_SOURCE" = /* ]] || MSG_SOURCE="$ROOT/$MSG_SOURCE"
+LOT_SIZE="${LOT_SIZE:-5}"
+LOT_GEOMETRIES="${LOT_GEOMETRIES:-ALL_GEOMETRY}"
+KEYS_FILE="${KEYS_FILE:-$HOME/rap-keys/keys.env}"
+RAPDET_VENV="${RAPDET_VENV:-$HOME/rapdet-venv}"
+PY="$RAPDET_VENV/bin/python"
+HIST_AUDIT="$ROOT/dataset/runtime-log-data/01_SELECTED_AUDIT.csv"
+
+# ---- resources: cores, memory and Java settings --------------------------------------------
+# CORES_LIST/NCORES: the cores every stage is pinned to (taskset); MEM_*_MB from /proc/meminfo.
+read -r CORES_LIST NCORES MEM_TOTAL_MB MEM_AVAIL_MB < <(python3 - "${LOT_CPU_CORES:-}" <<'EOF' || true
+import os, sys
+spec = sys.argv[1].replace(" ", "")
+usable = sorted(os.sched_getaffinity(0))
+if spec:
+    cores = set()
+    for part in spec.split(","):
+        a, _, b = part.partition("-")
+        cores.update(range(int(a), int(b or a) + 1))
+    bad = sorted(cores - set(usable))
+    if bad:
+        print(f"lot.sh: LOT_CPU_CORES lists cores this machine cannot use: {bad[:6]}{' ...' if len(bad) > 6 else ''} "
+              f"(usable: {usable[0]}-{usable[-1]})", file=sys.stderr); sys.exit(1)
+    cores = sorted(cores)
+else:
+    cores = usable
+runs, start = [], cores[0]
+for prev, cur in zip(cores, cores[1:] + [None]):
+    if cur != prev + 1:
+        runs.append(f"{start}-{prev}" if prev != start else f"{start}"); start = cur
+mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
+print(",".join(runs), len(cores), mem["MemTotal"] // 1024, mem.get("MemAvailable", mem["MemFree"]) // 1024)
+EOF
+)
+[[ -n "${NCORES:-}" ]] || die "could not read the CPU cores or memory of this machine (see LOT_CPU_CORES)"
+to_mb() {  # 24g -> 24576, 2048m -> 2048
+  local v="${1,,}"
+  case "$v" in *g) echo $(( ${v%g} * 1024 ));; *m) echo "${v%m}";; *) die "heap '$1': use a size like 24g or 4096m";; esac
+}
+LOT_JAVA_HEAP="${LOT_JAVA_HEAP:-$(( MEM_TOTAL_MB * 60 / 100 / 1024 > 2 ? MEM_TOTAL_MB * 60 / 100 / 1024 : 2 ))g}"
+VERIFY_JAVA_HEAP="${VERIFY_JAVA_HEAP:-2g}"
+DET_JAVA_HEAP="${DET_JAVA_HEAP:-3g}"
+DET_WORKERS="${DET_WORKERS:-$(( NCORES > 1 ? NCORES / 2 : 1 ))}"
+LOT_NICE="${LOT_NICE:-0}"
+LIMIT_PCT="${LOT_MEMORY_LIMIT_PERCENT:-85}"
+JVM_OVERHEAD_MB=512          # per Java process beyond its heap: metaspace, thread stacks, JNI/libjpeg buffers
+DET_PY_MB=1536               # per detection worker: Python feature extraction of one full-size image (estimate)
+if [[ -z "${VERIFY_WORKERS:-}" ]]; then
+  per=$(( $(to_mb "$VERIFY_JAVA_HEAP") + JVM_OVERHEAD_MB ))
+  VERIFY_WORKERS=$(( MEM_AVAIL_MB * LIMIT_PCT / 100 / per ))
+  (( VERIFY_WORKERS > NCORES / 2 )) && VERIFY_WORKERS=$(( NCORES / 2 ))
+  (( VERIFY_WORKERS < 1 )) && VERIFY_WORKERS=1
+fi
+share() { local n=$(( NCORES / $1 )); (( n < 1 )) && n=1; echo "$n"; }   # cores per process
+JVM_STABLE="-XX:+UseG1GC -XX:+ExitOnOutOfMemoryError"
+EMBED_JAVA_OPTS="-Djava.awt.headless=true -Xmx$LOT_JAVA_HEAP $JVM_STABLE -XX:ActiveProcessorCount=$NCORES ${LOT_JAVA_OPTS_EXTRA:-}"
+VERIFY_JAVA_OPTS="-Djava.awt.headless=true -Xmx$VERIFY_JAVA_HEAP -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError -XX:ActiveProcessorCount=$(share "$VERIFY_WORKERS")"
+DET_JAVA_OPTS="-Djava.awt.headless=true -Xmx$DET_JAVA_HEAP $JVM_STABLE -XX:ActiveProcessorCount=$(share "$DET_WORKERS")"
+EMBED_MB=$(( $(to_mb "$LOT_JAVA_HEAP") + JVM_OVERHEAD_MB ))
+VERIFY_MB=$(( VERIFY_WORKERS * ($(to_mb "$VERIFY_JAVA_HEAP") + JVM_OVERHEAD_MB) ))
+DET_MB=$(( DET_WORKERS * ($(to_mb "$DET_JAVA_HEAP") + JVM_OVERHEAD_MB + DET_PY_MB) ))
+gb() { awk -v m="$1" 'BEGIN { printf "%.1f GB", m / 1024 }'; }
+memory_guard() {  # stage planned_mb
+  local allowed=$(( MEM_AVAIL_MB * LIMIT_PCT / 100 ))
+  if (( $2 > allowed )); then
+    [[ "${FORCE:-false}" == true ]] && { echo "warning: $1 plans $(gb "$2"), above $(gb "$allowed") (FORCE=true)"; return; }
+    die "$1 plans $(gb "$2") of memory, but only $(gb "$allowed") is allowed ($LIMIT_PCT % of the $(gb "$MEM_AVAIL_MB") available now). Lower the heap or workers in $SETTINGS, stop other jobs, or start anyway with FORCE=true."
+  fi
+}
+run_limited() { nice -n "$LOT_NICE" taskset -c "$CORES_LIST" "$@"; }
+
+need_lot() {
+  [[ "$LOT" =~ ^[1-9][0-9]*$ ]] || die "give the lot number, e.g. scripts/lot.sh $CMD 1"
+  NAME="message_lot_$LOT"
+  LOT_DIR="$WORK/$NAME"
+}
+need_setup() { need_lot; [[ -f "$LOT_DIR/lot.info" ]] || die "$NAME is not set up: scripts/lot.sh setup $LOT"; }
+need_keys() {
+  [[ -f "$KEYS_FILE" ]] || die "keys file $KEYS_FILE missing: scripts/lot.sh prepare"
+  source "$KEYS_FILE"
+  local k; for k in RAP_ENC_KEY RAP_XOR_KEY RAP_STC_KEY; do [[ -n "${!k:-}" ]] || die "$k missing in $KEYS_FILE"; done
+  export RAP_ENC_KEY RAP_XOR_KEY RAP_STC_KEY
+}
+need_python() { [[ -x "$PY" ]] || die "Python environment $RAPDET_VENV missing: scripts/lot.sh prepare"; }
+batch_env() {
+  export CONTROL_DIR="$LOT_DIR/logs/embedding"
+  export INPUT_DIR="$PNG_DIR" MSG_DIR="$LOT_DIR/messages" OUTPUT_DIR="$LOT_DIR/stego"
+  export RAP_REPORT_DIR="$LOT_DIR/records" GEOMETRIES="$(sed -n 's/^geometries=//p' "$LOT_DIR/lot.info")"
+  export CPU_AFFINITY="$CORES_LIST" CPU_SLOTS="$NCORES" CARRIER_PARALLELISM="$NCORES"
+  export JAVA_OPTS="$EMBED_JAVA_OPTS"
+  # Each lot has its own preparation folder: Java processes that share one can fail when another exits.
+  export RAP_PREPARED_CACHE_DIR="$LOT_DIR/cache/prepared"
+  export RAP_BALANCE_PROFILE=B
+  unset RAP_ALLOW_CUSTOM_QF_RANGE RAP_STUDY_ALLOW_FIXED_QF
+}
+pid_alive() { [[ -f "$1" ]] && kill -0 "$(<"$1")" 2>/dev/null; }
+# Read the whole status output (a reader that stops early, like grep -q, makes it fail on a closed pipe).
+batch_status() { local st; st="$(scripts/background.sh status 2>/dev/null)" || true; printf '%s\n' "$st"; }
+batch_running() { [[ "$(batch_status)" == RUNNING* ]]; }
+study_resources() {  # refresh the resource keys of the lot's detection settings
+  python3 - "$LOT_DIR/study.json" "$DET_WORKERS" "$DET_JAVA_OPTS" <<'EOF'
+import json, sys
+p, workers, opts = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+c = json.load(open(p)); c.update(workers=workers, java_opts=opts)
+json.dump(c, open(p, "w"), indent=2)
+EOF
+}
+
+# ---- helpers of the single-call run ------------------------------------------------------------
+expand_lots() {  # "1" "1,3" "1-3" -> one lot number per line
+  local part a b n
+  for part in ${1//,/ }; do
+    if [[ "$part" =~ ^([1-9][0-9]*)-([1-9][0-9]*)$ ]]; then
+      a=${BASH_REMATCH[1]}; b=${BASH_REMATCH[2]}; (( a <= b )) || die "lot range $part runs backwards"
+      for (( n = a; n <= b; n++ )); do echo "$n"; done
+    elif [[ "$part" =~ ^[1-9][0-9]*$ ]]; then echo "$part"
+    else die "lots '$1': use 1, 1,2,3 or 1-3"; fi
+  done
+}
+conditions_done() {  # distinct conditions with a terminal record in the lot's audit
+  [[ -f "$LOT_DIR/records/audit_final_qf.csv" ]] || { echo 0; return; }
+  python3 - "$LOT_DIR/records/audit_final_qf.csv" <<'EOF'
+import csv, sys
+csv.field_size_limit(sys.maxsize)
+print(len({(r["image_id_text"], r["message_id_text"], r["sampling_geometry"])
+           for r in csv.DictReader(open(sys.argv[1], newline="", encoding="utf-8"))}))
+EOF
+}
+stamp() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+record() { echo "$(date '+%Y-%m-%d %H:%M:%S')  $1  $2" >> "$LOT_DIR/run_summary.txt"; }
+run_embed_stage() {
+  export CONTROL_DIR="$LOT_DIR/logs/embedding"
+  local total done_n resume log
+  total=$(sed -n 's/^conditions=//p' "$LOT_DIR/lot.info")
+  done_n=$(conditions_done)
+  if (( done_n >= total )); then echo "embedding complete ($done_n of $total conditions), skipped"; return 0; fi
+  if batch_running; then
+    echo "the embedding batch of $NAME is already running; waiting for it"
+  else
+    resume=false
+    [[ -n "$(find "$LOT_DIR/stego" -maxdepth 1 -name '*_stego.jpg' -print -quit)" ]] && resume=true
+    RESUME=$resume "$SELF" embed "$LOT" || return $?
+  fi
+  while batch_running; do sleep "${POLL_SECONDS:-60}"; done
+  log="$(batch_status | sed -n 's/^log=//p')"
+  [[ -n "$log" ]] && grep 'Final status' "$log" | tail -1 | sed 's/.*Final status/Final status/'  || true
+  done_n=$(conditions_done)
+  (( done_n >= total )) || { echo "embedding stopped after $done_n of $total conditions (log: $log)"; return 1; }
+  echo "embedding finished: $done_n of $total conditions"
+}
+run_one_lot() {  # all stages of one lot; returns 1 if the lot cannot go on
+  LOT="$1"; need_lot
+  local s rc
+  for s in ${RUN_STAGES//,/ }; do
+    stamp "lot $LOT: $s started"
+    rc=0
+    case "$s" in
+      setup)   "$SELF" setup "$LOT" || rc=$? ;;
+      embed)   run_embed_stage || rc=$? ;;
+      verify)  "$SELF" verify "$LOT" || rc=$? ;;
+      numbers) "$SELF" numbers "$LOT" || rc=$? ;;
+      detect)
+        if [[ -f "$LOT_DIR/detection/results/REPORT_v$VERSION.md" && "${REDO_DETECT:-false}" != true ]]; then
+          echo "detection report already there, skipped (REDO_DETECT=true runs it again)"
+        else
+          "$SELF" _detect "$LOT" || rc=$?
+        fi ;;
+      package) "$SELF" package "$LOT" || rc=$? ;;
+    esac
+    [[ -d "$LOT_DIR" ]] && record "$s" "exit=$rc"
+    stamp "lot $LOT: $s finished (exit $rc)"
+    if (( rc != 0 )); then
+      case "$s" in
+        setup|embed) stamp "lot $LOT: cannot continue without $s - fix the cause and run the same command again"
+                     return 1 ;;
+        verify) (( rc == 1 )) && stamp "lot $LOT: the extraction check found problems - see verification/SUMMARY.md" ;;
+        *) stamp "lot $LOT: $s failed; continuing with the next stage" ;;
+      esac
+    fi
+  done
+}
+
+case "$CMD" in
+run)
+  [[ -n "$LOT" ]] || die "give the lots: scripts/lot.sh run 1   (or 1,2,3 or 1-3), then NAME=value settings"
+  lots_text="$(expand_lots "$LOT")" || exit 2
+  mapfile -t lots <<< "$lots_text"
+  [[ -z "${LOT_MSGS:-}" || ${#lots[@]} -eq 1 ]] || die "LOT_MSGS can only be given with one lot"
+  stages="${STAGES:-setup,embed,verify,numbers,detect,package}"
+  for s in ${stages//,/ }; do
+    [[ " setup embed verify numbers detect package " == *" $s "* ]] || die "unknown stage '$s' in STAGES"
+  done
+  [[ -d "$PNG_DIR" ]] || die "PNG_DIR=$PNG_DIR does not exist (set it in $SETTINGS or as PNG_DIR=...)"
+  mkdir -p "$WORK/logs"
+  pidf="$WORK/logs/run.pid"
+  pid_alive "$pidf" && die "a run is already going in $WORK (pid $(<"$pidf")): scripts/lot.sh run-status"
+  log="$WORK/logs/run_v${VERSION}_$(date +%Y%m%d_%H%M%S).log"
+  { echo "lots: ${lots[*]}"; echo "stages: $stages"; echo "PNG_DIR=$PNG_DIR"; echo "WORK=$WORK"
+    for v in "${!GIVEN[@]}"; do echo "given: $v=${GIVEN[$v]}"; done
+    "$SELF" resources; echo; } > "$log" 2>&1
+  RUN_STAGES="$stages" setsid nohup "$SELF" _run "$LOT" >> "$log" 2>&1 < /dev/null &
+  echo $! > "$pidf"
+  echo "$log" > "$WORK/logs/run.current"
+  printf '%s\n' "${lots[@]}" > "$WORK/logs/run.lots"
+  echo "run started (pid $!): lots ${lots[*]}; stages $stages"
+  echo "log: $log"
+  echo "watch: scripts/lot.sh run-status     stop: scripts/lot.sh run-stop     continue later: the same run command"
+  ;;
+
+_run)  # the background job started by 'run'
+  export RUN_STAGES="${RUN_STAGES:-setup,embed,verify,numbers,detect,package}"
+  RUN_LOTS="$LOT"
+  stamp "run started on $(hostname): lots $RUN_LOTS, stages $RUN_STAGES"
+  if [[ ! -f "$KEYS_FILE" || ! -x "$PY" ]]; then
+    stamp "keys file or Python environment missing: running prepare"
+    "$SELF" prepare
+  fi
+  lots_text="$(expand_lots "$LOT")" || exit 2
+  for L in $lots_text; do
+    run_one_lot "$L" || { stamp "RUN STOPPED at lot $L"; exit 1; }
+  done
+  stamp "RUN FINISHED: lots $RUN_LOTS"
+  ;;
+
+run-status)
+  pidf="$WORK/logs/run.pid"
+  if pid_alive "$pidf"; then echo "RUNNING pid=$(<"$pidf")"; else echo STOPPED; fi
+  log="$(cat "$WORK/logs/run.current" 2>/dev/null || true)"
+  [[ -n "$log" && -f "$log" ]] || exit 0
+  echo "log=$log"
+  echo "-- stages"; grep -E '^\[[0-9-]+ [0-9:]+\] (lot [0-9]+: .* (started|finished)|RUN )' "$log" | tail -n 12 || true
+  echo "-- last lines"; grep -v '^\[' "$log" | grep -v '^$' | tail -n "${LINES:-6}" || true
+  ;;
+
+run-stop)
+  pidf="$WORK/logs/run.pid"
+  if pid_alive "$pidf"; then
+    kill -TERM -- "-$(<"$pidf")" 2>/dev/null || kill -TERM "$(<"$pidf")" || true
+    echo "run stopped (pid $(<"$pidf"))"
+  else
+    echo "no run going"
+  fi
+  # only the lots of the last 'run'; other lots' batches keep going
+  for L in $(cat "$WORK/logs/run.lots" 2>/dev/null || true); do
+    d="$WORK/message_lot_$L"
+    [[ -d "$d" ]] || continue
+    if CONTROL_DIR="$d/logs/embedding" batch_running; then
+      CONTROL_DIR="$d/logs/embedding" scripts/background.sh stop && echo "stopped the embedding batch of $(basename "$d")"
+    fi
+    dp="$d/logs/detection/detection.pid"
+    if pid_alive "$dp"; then kill -TERM -- "-$(<"$dp")" 2>/dev/null || true; echo "stopped the detection of $(basename "$d")"; fi
+  done
+  echo "continue later with the same 'scripts/lot.sh run ...' command"
+  ;;
+
+prepare)
+  if [[ -f "$KEYS_FILE" ]]; then
+    echo "keys: $KEYS_FILE already exists (kept unchanged)"
+  else
+    mkdir -p "$(dirname "$KEYS_FILE")" && chmod 700 "$(dirname "$KEYS_FILE")"
+    ( umask 077; python3 -c 'import secrets
+for n in ("RAP_ENC_KEY", "RAP_XOR_KEY", "RAP_STC_KEY"): print(f"export {n}={secrets.token_hex(32)}")' > "$KEYS_FILE" )
+    echo "keys: created $KEYS_FILE - back it up; every lot, resume and extraction needs these keys"
+  fi
+  if [[ ! -x "$PY" ]]; then python3 -m venv "$RAPDET_VENV"; fi
+  "$PY" -m pip install -q --upgrade pip
+  "$PY" -m pip install -q -r detection/requirements.txt duckdb
+  echo "python: $RAPDET_VENV ready"
+  ;;
+
+resources)
+  allowed=$(( MEM_AVAIL_MB * LIMIT_PCT / 100 ))
+  echo "machine : $(nproc --all) cores, $(gb "$MEM_TOTAL_MB") RAM, $(gb "$MEM_AVAIL_MB") available now"
+  echo "cores   : $CORES_LIST ($NCORES cores; LOT_CPU_CORES=${LOT_CPU_CORES:-all})   nice: $LOT_NICE"
+  echo "limit   : $LIMIT_PCT % of available memory = $(gb "$allowed")"
+  echo
+  printf '%-11s %-52s %s\n' stage "processes" "planned memory"
+  printf '%-11s %-52s %s\n' embedding "1 Java, heap $LOT_JAVA_HEAP, $NCORES cores" "$(gb "$EMBED_MB")"
+  printf '%-11s %-52s %s\n' verify "$VERIFY_WORKERS Java, heap $VERIFY_JAVA_HEAP, $(share "$VERIFY_WORKERS") core(s) each" "$(gb "$VERIFY_MB")"
+  printf '%-11s %-52s %s\n' detection "$DET_WORKERS workers, Java heap $DET_JAVA_HEAP + Python, $(share "$DET_WORKERS") core(s) each" "$(gb "$DET_MB")"
+  echo
+  for s in "embedding $EMBED_MB" "verify $VERIFY_MB" "detection $DET_MB"; do
+    set -- $s; (( $2 <= allowed )) && echo "  $1: fits" || echo "  $1: TOO MUCH - lower its heap or workers"
+  done
+  (( EMBED_MB + DET_MB <= allowed )) && echo "  embedding and detection at the same time: fits" \
+    || echo "  embedding and detection at the same time: does not fit - run them one after the other"
+  echo
+  echo "embedding JAVA_OPTS: $EMBED_JAVA_OPTS"
+  echo "verify    JAVA_OPTS: $VERIFY_JAVA_OPTS"
+  echo "detection JAVA_OPTS: $DET_JAVA_OPTS"
+  ;;
+
+setup)
+  need_lot
+  if [[ -n "${LOT_MSGS:-}" ]]; then
+    read -r -a ids <<< "$LOT_MSGS"
+  else
+    mapfile -t all < <(find "$MSG_SOURCE" -maxdepth 1 -name '*.msg' -printf '%f\n' | sed 's/\.msg$//' | sort)
+    first=$(( (LOT - 1) * LOT_SIZE ))
+    (( first < ${#all[@]} )) || die "lot $LOT needs messages from number $((first + 1)), but $MSG_SOURCE has ${#all[@]}"
+    ids=("${all[@]:first:LOT_SIZE}")
+  fi
+  for id in "${ids[@]}"; do [[ -f "$MSG_SOURCE/$id.msg" ]] || die "message $MSG_SOURCE/$id.msg not found"; done
+  created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if [[ -f "$LOT_DIR/lot.info" ]]; then
+    old="$(sed -n 's/^messages=//p' "$LOT_DIR/lot.info")"
+    [[ "$old" == "${ids[*]}" ]] || die "$NAME already exists with messages $old; use another lot number"
+    oldgeo="$(sed -n 's/^geometries=//p' "$LOT_DIR/lot.info")"
+    [[ "$oldgeo" == "$LOT_GEOMETRIES" ]] || die "$NAME already exists with geometries $oldgeo"
+    created="$(sed -n 's/^created_utc=//p' "$LOT_DIR/lot.info")"
+  fi
+  npng=$(find "$PNG_DIR" -maxdepth 1 -name '*.png' | wc -l)
+  (( npng > 0 )) || die "no .png files directly in PNG_DIR=$PNG_DIR"
+  if [[ "$LOT_GEOMETRIES" == ALL_GEOMETRY ]]; then ngeo=7; else ngeo=$(tr ',' '\n' <<< "$LOT_GEOMETRIES" | grep -c .); fi
+  mkdir -p "$LOT_DIR"/{messages,stego,records,logs,verification}
+  for id in "${ids[@]}"; do cp -p "$MSG_SOURCE/$id.msg" "$LOT_DIR/messages/"; done
+  python3 - "$LOT_DIR/messages" "$ROOT/dataset/messages/expected_messages.csv" <<'EOF'
+import csv, hashlib, sys
+from pathlib import Path
+d, exp = Path(sys.argv[1]), Path(sys.argv[2])
+hist = {r["message_id_text"]: r for r in csv.DictReader(open(exp, encoding="utf-8"))} if exp.is_file() else {}
+rows = []
+for p in sorted(d.glob("*.msg")):
+    b = p.read_bytes(); h = hashlib.sha256(b).hexdigest(); e = hist.get(p.stem, {})
+    same = "yes" if e.get("message_sha256") == h else ("no" if e else "not listed")
+    rows.append(dict(message_id=p.stem, bytes=len(b), sha256=h, thesis_sha256=e.get("message_sha256", ""),
+                     same_as_thesis_message=same))
+    if same == "no":
+        print(f"WARNING {p.name}: {len(b)} bytes, differs from the thesis message "
+              f"({e.get('raw_bytes')} bytes); its results are not comparable with the thesis")
+w = csv.DictWriter(open(d.parent / "lot_messages.csv", "w", newline="", encoding="utf-8"), fieldnames=list(rows[0]))
+w.writeheader(); w.writerows(rows)
+EOF
+  cat > "$LOT_DIR/lot.info" <<EOF
+lot=$LOT
+name=$NAME
+application_version=$VERSION
+source_commit=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
+created_utc=$created
+messages=${ids[*]}
+png_dir=$PNG_DIR
+png_count=$npng
+geometries=$LOT_GEOMETRIES
+conditions=$(( npng * ${#ids[@]} * ngeo ))
+EOF
+  dgeo="${DET_GEOMETRIES:-444,422,420,440,411,441,410}"
+  python3 - <<EOF
+import json
+c = json.load(open("$ROOT/detection/config.example.json"))
+c.update(repo="$ROOT", images="$PNG_DIR", messages="$LOT_DIR/messages", work="$LOT_DIR/detection",
+         geometries="$dgeo".split(","), qfs=[int(q) for q in "${DET_QFS:-}".split(",") if q.strip()],
+         min_images=int("${DET_MIN_IMAGES:-20}"), splits=int("${DET_SPLITS:-10}"))
+json.dump(c, open("$LOT_DIR/study.json", "w"), indent=2)
+EOF
+  study_resources
+  echo "$NAME ready in $LOT_DIR"
+  sed -n 's/^\(messages\|png_count\|geometries\|conditions\)=/  \1: /p' "$LOT_DIR/lot.info"
+  ;;
+
+embed)
+  need_setup; need_keys; batch_env
+  if [[ "${RESUME:-false}" != true ]] && [[ -n "$(find "$OUTPUT_DIR" -maxdepth 1 -name '*_stego.jpg' -print -quit)" ]]; then
+    die "$NAME already has stego outputs; continue it with: RESUME=true scripts/lot.sh embed $LOT"
+  fi
+  memory_guard "embedding" "$EMBED_MB"
+  mkdir -p "$RAP_PREPARED_CACHE_DIR"
+  export RESUME="${RESUME:-false}"
+  export MANIFEST="$RAP_REPORT_DIR/batch_manifests/batch_v${VERSION}_${NAME}_$(date +%Y%m%d_%H%M%S).csv"
+  echo "$NAME: embedding $(sed -n 's/^conditions=//p' "$LOT_DIR/lot.info") conditions (resume=$RESUME)"
+  echo "  cores $CORES_LIST ($NCORES), heap $LOT_JAVA_HEAP, nice $LOT_NICE"
+  nice -n "$LOT_NICE" scripts/background.sh start
+  ;;
+
+embed-status|embed-tail|embed-stop)
+  need_setup; export CONTROL_DIR="$LOT_DIR/logs/embedding"
+  scripts/background.sh "${CMD#embed-}"
+  ;;
+
+verify)
+  need_setup; need_keys
+  export CONTROL_DIR="$LOT_DIR/logs/embedding"
+  if batch_running; then
+    echo "note: the embedding batch of $NAME is still running; checking the outputs written so far"
+  fi
+  [[ -f "$LOT_DIR/records/audit_final_qf.csv" ]] || die "no audit yet: run scripts/lot.sh embed $LOT first"
+  memory_guard "verify" "$VERIFY_MB"
+  echo "  cores $CORES_LIST, $VERIFY_WORKERS extractions at a time, heap $VERIFY_JAVA_HEAP each"
+  JAVA_OPTS="$VERIFY_JAVA_OPTS" run_limited python3 tools/verify_extraction.py \
+    --audit "$LOT_DIR/records/audit_final_qf.csv" --out "$LOT_DIR/verification" \
+    --sample "${VERIFY_SAMPLE:-200}" --workers "$VERIFY_WORKERS" \
+    --wrong-key-controls "${WRONG_KEY_CONTROLS:-21}" --label "$NAME"
+  ;;
+
+numbers)
+  need_setup; need_python
+  [[ -f "$LOT_DIR/records/audit_final_qf.csv" ]] || die "no audit yet: run scripts/lot.sh embed $LOT first"
+  "$PY" tools/paper_numbers.py --audit "$LOT_DIR/records/audit_final_qf.csv" --dedupe latest \
+    --out "$LOT_DIR/paper_numbers"
+  read -r -a ids <<< "$(sed -n 's/^messages=//p' "$LOT_DIR/lot.info")"
+  if [[ -f "$HIST_AUDIT" ]] && head -c 40 "$HIST_AUDIT" | grep -q git-lfs; then
+    echo "fetching the thesis audit (Git LFS, 1.89 GB) ..."
+    git lfs pull --include dataset/runtime-log-data/01_SELECTED_AUDIT.csv || true
+  fi
+  if [[ -f "$HIST_AUDIT" ]] && ! head -c 40 "$HIST_AUDIT" | grep -q git-lfs; then
+    excl=()
+    for m in $(seq -f %03g 1 15); do [[ " ${ids[*]} " == *" $m "* ]] || excl+=(--exclude-message "$m"); done
+    "$PY" tools/paper_numbers.py --audit "$HIST_AUDIT" "${excl[@]}" --out "$LOT_DIR/paper_numbers_thesis_same_messages"
+    echo "compare: $LOT_DIR/paper_numbers/SUMMARY.md  with  $LOT_DIR/paper_numbers_thesis_same_messages/SUMMARY.md"
+    [[ "$(sed -n 's/^geometries=//p' "$LOT_DIR/lot.info")" == ALL_GEOMETRY ]] || \
+      echo "note: this lot ran only some geometries; the thesis tables cover all seven - compare per geometry"
+    if grep -q ',no$' "$LOT_DIR/lot_messages.csv"; then
+      echo "note: $(grep ',no$' "$LOT_DIR/lot_messages.csv" | cut -d, -f1 | tr '\n' ' ')differ(s) from the thesis messages; compare those rows with care"
+    fi
+  else
+    echo "thesis audit not available (git lfs pull failed); skipped the thesis comparison"
+  fi
+  ;;
+
+detect-pilot)
+  need_setup; need_python; study_resources
+  memory_guard "detection" "$DET_MB"
+  PYTHONPATH="$ROOT/detection" "$PY" detection/tests/test_classify_synthetic.py
+  PYTHONPATH="$ROOT/detection" run_limited "$PY" -m rapdet.pipeline --config "$LOT_DIR/study.json" --limit "${DET_PILOT:-20}"
+  PYTHONPATH="$ROOT/detection" "$PY" - "$LOT_DIR/study.json" <<'EOF'
+import sys
+from rapdet.common import load_config, tagged, work_paths
+from rapdet.classify import feasibility, load_index
+cfg = load_config(sys.argv[1])
+f = feasibility(load_index(cfg))
+out = work_paths(cfg)["results"] / tagged("feasibility.csv")
+out.parent.mkdir(parents=True, exist_ok=True)
+f.to_csv(out, index=False)
+print(f[["setting", "method", "images", "ok", "infeasible", "errors", "no_cover", "seconds_mean"]].to_string(index=False))
+print(f"\nwritten: {out}\nEvery baseline should be ok for every image; RAP-UNIWARD 'infeasible' counts are results.")
+EOF
+  echo "pilot done; the full run (scripts/lot.sh detect $LOT) continues from these images"
+  ;;
+
+detect)
+  need_setup; need_python; study_resources
+  mkdir -p "$LOT_DIR/logs/detection"
+  pidf="$LOT_DIR/logs/detection/detection.pid"
+  pid_alive "$pidf" && die "detection of $NAME is already running (pid $(<"$pidf"))"
+  memory_guard "detection" "$DET_MB"
+  log="$LOT_DIR/logs/detection/detection_v${VERSION}_$(date +%Y%m%d_%H%M%S).log"
+  setsid nohup "$SELF" _detect "$LOT" > "$log" 2>&1 < /dev/null &
+  echo $! > "$pidf"
+  echo "$NAME: detection started (pid $!; cores $CORES_LIST, $DET_WORKERS workers, Java heap $DET_JAVA_HEAP each)"
+  echo "log: $log"
+  echo "after an interruption run the same command again: finished images are kept"
+  ;;
+
+_detect)  # detection pipeline, classifiers and report in the foreground (used by 'detect' and 'run')
+  need_setup; need_python; study_resources
+  memory_guard "detection" "$DET_MB"
+  cfg="$LOT_DIR/study.json"
+  export PYTHONPATH="$ROOT/detection"
+  echo "$NAME: detection on cores $CORES_LIST, $DET_WORKERS workers, Java heap $DET_JAVA_HEAP each"
+  run_limited "$PY" -m rapdet.pipeline --config "$cfg"
+  run_limited "$PY" -m rapdet.classify --config "$cfg" --workers "${DET_CLASSIFY_WORKERS:-$DET_WORKERS}"
+  run_limited "$PY" -m rapdet.report --config "$cfg"
+  echo "DETECTION FINISHED"
+  ;;
+
+detect-status|detect-stop)
+  need_setup
+  pidf="$LOT_DIR/logs/detection/detection.pid"
+  if [[ "$CMD" == detect-stop ]]; then
+    if pid_alive "$pidf"; then
+      kill -TERM -- "-$(<"$pidf")" 2>/dev/null || kill -TERM "$(<"$pidf")"
+      echo "stopped pid $(<"$pidf")"
+    else
+      echo STOPPED
+    fi
+  else
+    if pid_alive "$pidf"; then echo "RUNNING pid=$(<"$pidf")"; else echo STOPPED; fi
+    log="$(ls -t "$LOT_DIR"/logs/detection/detection_*.log 2>/dev/null | head -1 || true)"
+    [[ -n "$log" ]] && { echo "log=$log"; tail -n 5 "$log"; }
+  fi
+  ;;
+
+package)
+  need_setup
+  mkdir -p "$WORK/packages"
+  zipf="$WORK/packages/RAP-UNIWARD-${VERSION}_${NAME}.zip"
+  python3 - "$LOT_DIR" "$zipf" "${PACKAGE_STEGO:-false}" "$VERSION" <<'EOF'
+import datetime, hashlib, sys, zipfile
+from pathlib import Path
+lot, zipf, stego, version = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] == "true", sys.argv[4]
+skip_dirs = {"tmp", "features", "jpegs"}           # detection scratch: large and rebuilt on demand
+files = []
+for p in sorted(lot.rglob("*")):
+    rel = p.relative_to(lot)
+    if not p.is_file() or p.name.endswith(".lock") or p.name in ("state.json", "detection.pid"):
+        continue
+    if rel.parts[0] == "cache":
+        continue
+    if rel.parts[0] == "detection" and len(rel.parts) > 1 and rel.parts[1] in skip_dirs:
+        continue
+    if rel.parts[0] == "stego" and p.name.endswith(".jpg") and not stego:
+        continue
+    files.append((p, rel))
+sums = []
+for p, rel in files:
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""): h.update(b)
+    sums.append(f"{h.hexdigest()}  {lot.name}/{rel.as_posix()}")
+summaries = ["paper_numbers/SUMMARY.md", "paper_numbers_thesis_same_messages/SUMMARY.md",
+             "verification/SUMMARY.md", f"detection/results/REPORT_v{version}.md"]
+readme = [f"{lot.name} - RAP-UNIWARD {version} results package",
+          f"made {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M} UTC", "",
+          (lot / "lot.info").read_text(), "Contents:",
+          "  messages/, lot_messages.csv          the lot's messages and SHA-256 (thesis match per message)",
+          "  records/                             embedding audit (audit_final_qf.csv) and batch manifests",
+          "  stego/                               .verified sidecars" + (" and stego JPEGs" if stego else
+                                                  " (stego JPEGs left out; PACKAGE_STEGO=true adds them)"),
+          "  verification/                        independent extraction check and wrong-key controls",
+          "  paper_numbers/                       paper tables of this lot",
+          "  paper_numbers_thesis_same_messages/  thesis numbers for the same messages",
+          "  detection/results, detection/manifest  steganalysis results (scratch features and JPEGs left out)",
+          "  logs/, study.json                    embedding and detection logs, detection settings",
+          "  SHA256SUMS                           hash of every file in this package", "",
+          "Summaries:"] + [f"  {s}" + ("" if (lot / s).is_file() else "   (not run yet)") for s in summaries] + [
+          "", "The keys are not in this package. Keep the keys file safe: extraction needs it."]
+with zipfile.ZipFile(zipf, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+    for p, rel in files:
+        z.write(p, f"{lot.name}/{rel.as_posix()}")
+    z.writestr(f"{lot.name}/README.txt", "\n".join(readme) + "\n")
+    z.writestr(f"{lot.name}/SHA256SUMS", "\n".join(sums) + "\n")
+print(f"{zipf}  ({len(files) + 2} files, {zipf.stat().st_size / 1e6:.1f} MB)")
+EOF
+  ;;
+
+status)
+  need_setup
+  echo "== $NAME  ($LOT_DIR)"
+  sed -n 's/^\(messages\|png_count\|geometries\|conditions\|created_utc\)=/  \1: /p' "$LOT_DIR/lot.info"
+  export CONTROL_DIR="$LOT_DIR/logs/embedding"
+  echo "  embedding: $(batch_status | head -1)"
+  if [[ -f "$LOT_DIR/records/audit_final_qf.csv" ]]; then
+    python3 - "$LOT_DIR/records/audit_final_qf.csv" <<'EOF'
+import csv, sys
+from collections import Counter
+csv.field_size_limit(sys.maxsize)
+last = {}
+for r in csv.DictReader(open(sys.argv[1], newline="", encoding="utf-8")):
+    last[(r["image_id_text"], r["message_id_text"], r["sampling_geometry"])] = r["status"]
+c = Counter(last.values())
+print("  conditions done: %d (%s)" % (len(last), ", ".join(f"{k} {v}" for k, v in sorted(c.items()))))
+EOF
+  fi
+  pidf="$LOT_DIR/logs/detection/detection.pid"
+  pid_alive "$pidf" && echo "  detection: RUNNING (pid $(<"$pidf"))" || echo "  detection: not running"
+  for s in verification/SUMMARY.md paper_numbers/SUMMARY.md detection/results/REPORT_v$VERSION.md; do
+    [[ -f "$LOT_DIR/$s" ]] && echo "  done: $s" || echo "  not yet: $s"
+  done
+  zipf="$WORK/packages/RAP-UNIWARD-${VERSION}_${NAME}.zip"
+  [[ -f "$zipf" ]] && echo "  package: $zipf" || true
+  [[ -f "$LOT_DIR/run_summary.txt" ]] && { echo "  last stages of 'run':"; tail -n 6 "$LOT_DIR/run_summary.txt" | sed 's/^/    /'; } || true
+  ;;
+
+list)
+  shopt -s nullglob
+  for f in "$WORK"/message_lot_*/lot.info; do
+    printf '%-16s %s\n' "$(sed -n 's/^name=//p' "$f")" "messages $(sed -n 's/^messages=//p' "$f")"
+  done
+  ;;
+
+*) usage 2 ;;
+esac

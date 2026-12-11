@@ -122,6 +122,7 @@ classification stage adds 10 trainings per setting and method; use `--workers`. 
   separates a shifted feature set (P_E 0) and not a noise-only one (P_E ≈ 0.5).
 * `python3 tools/check_messages.py` — message 004 in the repository duplicates 003; restore the
   117-byte historical file (SHA-256 `e6330627…3fc4`) if you have it.
-* Run the 20-image pilot and check `feasibility_v1.1.0.0.csv`: every baseline should be `ok` for
+* Run the 20-image pilot and check `feasibility_v1.1.0.0.csv` (written by `rapdet.classify`;
+  `scripts/lot.sh detect-pilot` prints it straight after the pilot): every baseline should be `ok` for
   every image; RAP-UNIWARD's `infeasible` counts are results, not faults. `REPORT_v1.1.0.0.md` lists
   how many files' header geometry disagreed with the requested one (should be 0).

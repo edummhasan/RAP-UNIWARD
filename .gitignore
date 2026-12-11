@@ -17,3 +17,7 @@ results/*
 # Python
 __pycache__/
 *.pyc
+
+# Local settings (copy from the .example files)
+config/local.env
+config/lot.env

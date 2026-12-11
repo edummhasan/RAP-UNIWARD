@@ -175,6 +175,8 @@ def run(cfg, feature: str, splits: int, settings=None, verbose=True, workers=1):
     for setting in sorted(stego.setting.unique()):
         if settings and setting not in settings:
             continue
+        if setting.endswith("_reference"):
+            continue            # cover-plausibility records (libjpeg): classified by run_reference
         sub = stego[stego.setting == setting]
         methods = sorted(sub.method.unique())
         ok = sub[sub.status == "OK"].groupby("image").method.apply(set)
@@ -196,6 +198,10 @@ def run(cfg, feature: str, splits: int, settings=None, verbose=True, workers=1):
                     data[k].append(z[k])
             keep.append(i)
         matched = keep
+        if len(matched) < max(4, cfg.get("min_images", 20)):
+            if verbose:
+                print(f"{setting}: only {len(matched)} images with every feature, skipped")
+            continue
         X = {k: np.nan_to_num(np.vstack(v).astype(np.float64), nan=0.0, posinf=0.0, neginf=0.0)
              for k, v in data.items()}
         n = len(matched)

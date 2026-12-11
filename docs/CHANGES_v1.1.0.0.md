@@ -53,3 +53,30 @@ the repository check refuse a mismatch.
   reproduces the thesis headline numbers (see `RUN_GUIDE.md`, section 5).
 * Detection pipeline: 10-image pilot (4:2:0, QF 75), adaptive operating point on 4:2:0 and 4:4:4,
   QF 100 with RJCA, synthetic classifier check.
+
+## Additions of 10 December 2026 (application unchanged, still 1.1.0.0)
+
+| File | Change | Why |
+|---|---|---|
+| `scripts/lot.sh`, `config/lot.env.example`, `docs/LOTS.md` (new) | Runs embedding, extraction check, paper tables, detection and a results package per message lot (`message_lot_X`, package `RAP-UNIWARD-1.1.0.0_message_lot_X.zip`), with chosen CPU cores (taskset), Java heap, priority and a memory guard | One command set per lot; avoids overloading the machine |
+| `tools/verify_extraction.py` (new) | Receiver-side check: `run.sh extract` with only PNG, stego JPEG and keys; checks hashes, geometry, QF and bytes; wrong-key controls must be rejected by authentication | Independent evidence that the outputs decode |
+| `detection/rapdet/classify.py` | The cover-plausibility records (`*_reference`, method `libjpeg`) are left to `run_reference` | `classify` stopped with "need at least one array to concatenate" after the main detectors, so the plausibility check and report never ran |
+| `tools/paper_numbers.py` | Tables only the geometries present; empty intervals are NaN | Crashed on runs with fewer than seven geometries |
+| `config/cpu.env.example` | No longer sets `RAP_REPORT_DIR=results` | It overrode the wrapper's `results/v1.1.0.0` |
+| `.github/workflows/ci.yml` | Java 21 fix of 9 December restored | The 9 December push to `main` brought back the earlier file, whose JDK step fails on GitHub's runner |
+| `.gitignore` | Ignores `config/local.env`, `config/lot.env` | Local settings stay out of Git |
+
+Found while testing: Java processes that share one `RAP_PREPARED_CACHE_DIR` (default
+`build/true_parallel_prepared_cache`) can fail with "Cannot open output JPEG", because each deletes
+the folder when it exits if it is empty at that moment. A single batch is not affected; `lot.sh` and
+`verify_extraction.py` give every lot and every extraction its own folder, and `multi-gpu.sh` already
+did so per GPU. The detection pipeline turns the cache off.
+
+### Single-call run (10 December 2026, later)
+
+`scripts/lot.sh run LOTS [NAME=value ...]` runs setup, embedding, extraction check, tables,
+detection and package for one or more lots (`1`, `1,2,3`, `1-3`) in one background job;
+`run-status` and `run-stop` watch and stop it, and the same command continues an interrupted run.
+Settings can be given as `NAME=value` arguments to every lot.sh command; without
+`config/lot.env` the example's defaults apply. Batch status checks now read the whole status
+output: a reader that stopped after the first line made the status tool fail under `pipefail`.

@@ -75,15 +75,18 @@ def boot_weights(n_clusters: int, B: int, seed: int) -> np.ndarray:
 
 
 def ratio_ci(num: np.ndarray, den: np.ndarray, W: np.ndarray, alphas=(0.05,)):
-    est = num.sum() / den.sum()
     bn = W @ num.astype(np.float32)
     bd = W @ den.astype(np.float32)
     with np.errstate(invalid="ignore", divide="ignore"):
+        est = num.sum() / den.sum()
         b = bn / bd
     b = b[np.isfinite(b)]
     out = [est]
     for a in alphas:
-        out += [float(np.quantile(b, a / 2)), float(np.quantile(b, 1 - a / 2))]
+        if b.size == 0:          # no observations (e.g. no pair verified under both geometries)
+            out += [float("nan"), float("nan")]
+        else:
+            out += [float(np.quantile(b, a / 2)), float(np.quantile(b, 1 - a / 2))]
     return out
 
 
@@ -107,8 +110,10 @@ def main(argv=None) -> int:
     d["img"] = d.image.map(img_index)
     N = len(images)
     W = boot_weights(N, a.bootstrap, a.seed)
-    n_pairs = len(GEOMETRIES) * (len(GEOMETRIES) - 1) // 2
-    alpha_bonf = 0.05 / n_pairs
+    # A run may cover only some geometries (e.g. GEOMETRIES=420,444): tabulate those present.
+    present = [g for g in GEOMETRIES if g in set(d.geometry)]
+    n_pairs = len(present) * (len(present) - 1) // 2
+    alpha_bonf = 0.05 / max(n_pairs, 1)
 
     # ---- overall ------------------------------------------------------------------
     total, ver = len(d), int(d.ok.sum())
@@ -131,7 +136,7 @@ def main(argv=None) -> int:
 
     # ---- per geometry -------------------------------------------------------------
     rows = []
-    for g in GEOMETRIES:
+    for g in present:
         s = d[d.geometry == g]
         per = s.groupby("img").agg(ok=("ok", "sum"), n=("ok", "size")).reindex(range(N), fill_value=0)
         est, lo, hi = ratio_ci(per.ok.values, per.n.values, W)
@@ -152,7 +157,7 @@ def main(argv=None) -> int:
                              values="png_psnr").reindex(wide_ok.index)
     img_of = wide_ok.index.get_level_values("img").to_numpy()
     prow = []
-    for ga, gb in itertools.combinations(GEOMETRIES, 2):
+    for ga, gb in itertools.combinations(present, 2):
         A, B_ = wide_ok[ga].to_numpy(), wide_ok[gb].to_numpy()
         m = ~(np.isnan(A) | np.isnan(B_))
         A, B_, im = A[m].astype(int), B_[m].astype(int), img_of[m]
@@ -173,7 +178,7 @@ def main(argv=None) -> int:
             e2, l2, h2 = ratio_ci(dn, dc, W)
             r.update({f"psnr_{name}_diff_db": e2, f"psnr_{name}_ci95_lo": l2, f"psnr_{name}_ci95_hi": h2})
         prow.append(r)
-    paired = pd.DataFrame(prow)
+    paired = pd.DataFrame(prow, columns=["geometry_a", "geometry_b"] if not prow else None)
     paired.to_csv(a.out / "paired_geometry.csv", index=False)
 
     # ---- messages and images ------------------------------------------------------------
@@ -193,13 +198,14 @@ def main(argv=None) -> int:
     lines = [
         "# Paper numbers from the selected audit", "",
         f"- Conditions: {total:,}; verified: {ver:,} ({100 * o.rate:.4f} %); no output: {total - ver:,}.",
-        f"- First passing QF 75: {q75:,} of {ver:,} verified ({100 * q75 / ver:.4f} %).",
+        f"- First passing QF 75: {q75:,} of {ver:,} verified ({100 * q75 / max(ver, 1):.4f} %).",
         f"- Without message 004: {int(o.verified_without_004):,} of {int(o.conditions_without_004):,} "
         f"({100 * o.rate_without_004:.4f} %).",
         f"- Mean PSNR of verified outputs: {o.mean_ref_psnr_verified:.2f} dB against the reference JPEG, "
         f"{o.mean_png_psnr_verified:.2f} dB against the PNG.",
         f"- Images with at least one failed condition: {len(fails):,} of {N:,}; "
         f"with no verified output: {int((per_img.verified == 0).sum())}.",
+        f"- Geometries: {', '.join(present)}; messages: {', '.join(sorted(d.message.unique()))}.",
         f"- Cluster bootstrap: {a.bootstrap:,} resamples of the {N:,} source images, seed {a.seed}; "
         f"Bonferroni level {alpha_bonf:.5f} for {n_pairs} pairs.",
     ]

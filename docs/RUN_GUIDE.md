@@ -36,6 +36,10 @@ python3 tools/check_messages.py                             # fails until 004.ms
 Do not export `RAP_ALLOW_CUSTOM_QF_RANGE` or `RAP_STUDY_ALLOW_FIXED_QF` in the shell that runs
 `test.sh`: the conformance self-test expects a narrowed QF range to be rejected.
 
+**Message lots.** To run, check and package the experiments one lot of messages at a time
+(`message_lot_1`, `message_lot_2`, …) with chosen CPU cores, memory and Java settings, use
+`scripts/lot.sh`: see [LOTS.md](LOTS.md). Sections 3–6 describe the same steps by hand.
+
 ## 3. Inputs
 
 * **Images.** Put the 3,550 normalized 24-bit RGB PNGs in one folder (for example
@@ -107,7 +111,7 @@ pip install -r detection/requirements.txt
 cp detection/config.example.json ~/study.json      # set repo, images, messages, work, workers
 export PYTHONPATH="$PWD/detection"
 python detection/tests/test_classify_synthetic.py
-python -m rapdet.pipeline --config ~/study.json --limit 20      # pilot: check feasibility_v1.1.0.0.csv
+python -m rapdet.pipeline --config ~/study.json --limit 20      # pilot (then classify writes feasibility_v1.1.0.0.csv)
 python -m rapdet.pipeline --config ~/study.json                 # full run, resumable
 python -m rapdet.classify --config ~/study.json --workers 8
 python -m rapdet.report   --config ~/study.json                 # <work>/results/REPORT_v1.1.0.0.md
