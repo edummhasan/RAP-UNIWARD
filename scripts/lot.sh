@@ -89,31 +89,42 @@ HIST_AUDIT="$ROOT/dataset/runtime-log-data/01_SELECTED_AUDIT.csv"
 
 # ---- resources: cores, memory and Java settings --------------------------------------------
 # CORES_LIST/NCORES: the cores every stage is pinned to (taskset); MEM_*_MB from /proc/meminfo.
-read -r CORES_LIST NCORES MEM_TOTAL_MB MEM_AVAIL_MB < <(python3 - "${LOT_CPU_CORES:-}" <<'EOF' || true
+# USABLE_LIST/NUSABLE: the cores this machine really has online for us. `nproc --all` can count far more
+# (a VM may report CPUs it could hot-plug), and taskset cannot pin to those.
+# STREAM_LIST: the cores of the stream checkers (STREAM_CPU_CORES; empty = the cores of the embedding).
+read -r CORES_LIST NCORES MEM_TOTAL_MB MEM_AVAIL_MB USABLE_LIST NUSABLE STREAM_LIST < <(python3 - "${LOT_CPU_CORES:-}" "${STREAM_CPU_CORES:-}" <<'EOF' || true
 import os, sys
-spec = sys.argv[1].replace(" ", "")
 usable = sorted(os.sched_getaffinity(0))
-if spec:
+def runs(cores):
+    out, start = [], cores[0]
+    for prev, cur in zip(cores, cores[1:] + [None]):
+        if cur != prev + 1:
+            out.append(f"{start}-{prev}" if prev != start else f"{start}"); start = cur
+    return ",".join(out)
+def parse(name, spec):
+    spec = spec.replace(" ", "")
+    if not spec:
+        return None
     cores = set()
-    for part in spec.split(","):
-        a, _, b = part.partition("-")
-        cores.update(range(int(a), int(b or a) + 1))
+    try:
+        for part in spec.split(","):
+            a, _, b = part.partition("-")
+            cores.update(range(int(a), int(b or a) + 1))
+    except ValueError:
+        print(f"lot.sh: {name}={spec}: use core numbers like 0-23 or 0-11,24-35", file=sys.stderr); sys.exit(1)
     bad = sorted(cores - set(usable))
-    if bad:
-        print(f"lot.sh: LOT_CPU_CORES lists cores this machine cannot use: {bad[:6]}{' ...' if len(bad) > 6 else ''} "
-              f"(usable: {usable[0]}-{usable[-1]})", file=sys.stderr); sys.exit(1)
-    cores = sorted(cores)
-else:
-    cores = usable
-runs, start = [], cores[0]
-for prev, cur in zip(cores, cores[1:] + [None]):
-    if cur != prev + 1:
-        runs.append(f"{start}-{prev}" if prev != start else f"{start}"); start = cur
+    if bad or not cores:
+        print(f"lot.sh: {name}={spec} lists cores this machine cannot use: {bad[:6]}{' ...' if len(bad) > 6 else ''} "
+              f"(usable here: {runs(usable)}, {len(usable)} cores)", file=sys.stderr); sys.exit(1)
+    return sorted(cores)
+cores = parse("LOT_CPU_CORES", sys.argv[1]) or usable
+stream = parse("STREAM_CPU_CORES", sys.argv[2])
 mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
-print(",".join(runs), len(cores), mem["MemTotal"] // 1024, mem.get("MemAvailable", mem["MemFree"]) // 1024)
+print(runs(cores), len(cores), mem["MemTotal"] // 1024, mem.get("MemAvailable", mem["MemFree"]) // 1024,
+      runs(usable), len(usable), runs(stream) if stream else "")
 EOF
 )
-[[ -n "${NCORES:-}" ]] || die "could not read the CPU cores or memory of this machine (see LOT_CPU_CORES)"
+[[ -n "${NCORES:-}" ]] || die "could not read the CPU cores or memory of this machine (see LOT_CPU_CORES and STREAM_CPU_CORES)"
 to_mb() {  # 24g -> 24576, 2048m -> 2048
   local v="${1,,}"
   case "$v" in *g) echo $(( ${v%g} * 1024 ));; *m) echo "${v%m}";; *) die "heap '$1': use a size like 24g or 4096m";; esac
@@ -227,7 +238,7 @@ stream_pass() {  # one incremental extraction check of new outputs; "final" adds
   if [[ "$PER_SET" == true ]]; then need_python; py="$PY"; perset=(--per-set "$LOT_DIR/perset/features"); fi
   # the checkers may have cores of their own (STREAM_CPU_CORES), so they do not slow the embedding
   JAVA_OPTS="$STREAM_JAVA_OPTS" PYTHONPATH="$ROOT/detection" nice -n "$LOT_NICE" \
-    taskset -c "${STREAM_CPU_CORES:-$CORES_LIST}" "$py" tools/verify_extraction.py \
+    taskset -c "${STREAM_LIST:-$CORES_LIST}" "$py" tools/verify_extraction.py \
     --follow --delete-passed --audit "$LOT_DIR/records/audit_final_qf.csv" --out "$LOT_DIR/verification" \
     --png-dir "$PNG_DIR" --workers "$STREAM_VERIFY_WORKERS" --control-every "${CONTROL_EVERY:-1000}" \
     --label "$NAME" "${perset[@]}" "${final[@]}" || rc=$?
@@ -290,7 +301,14 @@ run_embed_stage() {
     RESUME=$resume "$SELF" embed "$LOT" || return $?
   fi
   if [[ "$STREAM" == true ]]; then
-    while batch_running; do stream_pass || true; sleep "${POLL_SECONDS:-60}"; done
+    local fails=0
+    while batch_running; do
+      if stream_pass; then fails=0; else
+        fails=$(( fails + 1 ))
+        (( fails % 10 == 3 )) && stamp "WARNING lot $LOT: the stream check failed $fails times in a row - new outputs are NOT checked or deleted (see the lines above)"
+      fi
+      sleep "${POLL_SECONDS:-60}"
+    done
   else
     while batch_running; do sleep "${POLL_SECONDS:-60}"; done
   fi
@@ -434,7 +452,8 @@ for n in ("RAP_ENC_KEY", "RAP_XOR_KEY", "RAP_STC_KEY"): print(f"export {n}={secr
 
 resources)
   allowed=$(( MEM_AVAIL_MB * LIMIT_PCT / 100 ))
-  echo "machine : $(nproc --all) cores, $(gb "$MEM_TOTAL_MB") RAM, $(gb "$MEM_AVAIL_MB") available now"
+  echo "machine : $NUSABLE cores usable ($USABLE_LIST), $(gb "$MEM_TOTAL_MB") RAM, $(gb "$MEM_AVAIL_MB") available now"
+  (( $(nproc --all) > NUSABLE )) && echo "          (the system lists $(nproc --all) CPUs, but only these $NUSABLE are online; use only these numbers)"
   echo "cores   : $CORES_LIST ($NCORES cores; LOT_CPU_CORES=${LOT_CPU_CORES:-all})   nice: $LOT_NICE"
   echo "limit   : $LIMIT_PCT % of available memory = $(gb "$allowed")"
   echo
@@ -443,7 +462,7 @@ resources)
   printf '%-11s %-52s %s\n' verify "$VERIFY_WORKERS Java, heap $VERIFY_JAVA_HEAP, $(share "$VERIFY_WORKERS") core(s) each" "$(gb "$VERIFY_MB")"
   printf '%-11s %-52s %s\n' detection "$DET_WORKERS workers, Java heap $DET_JAVA_HEAP + Python, $(share "$DET_WORKERS") core(s) each" "$(gb "$DET_MB")"
   [[ "$STREAM" == true ]] && printf '%-11s %-52s %s\n' "+ stream" "$STREAM_VERIFY_WORKERS set checks beside the embedding, heap $VERIFY_JAVA_HEAP$([[ "$PER_SET" == true ]] && echo ' + features')" "$(gb "$STREAM_MB")"
-  [[ "$STREAM" == true ]] && echo "            checkers on cores ${STREAM_CPU_CORES:-$CORES_LIST (shared with the embedding; STREAM_CPU_CORES gives them their own)}"
+  [[ "$STREAM" == true ]] && echo "            checkers on cores ${STREAM_LIST:-$CORES_LIST (shared with the embedding; STREAM_CPU_CORES gives them their own)}"
   [[ "$PER_SET" == true ]] && printf '%-11s %-52s %s\n' classify "${DET_CLASSIFY_WORKERS:-$DET_WORKERS} detector trainings at a time" "$(gb "$CLASSIFY_MB")"
   echo
   [[ "$STREAM" == true ]] && EMBED_MB=$(( EMBED_MB + STREAM_MB ))

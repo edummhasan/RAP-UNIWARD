@@ -112,3 +112,9 @@ checked as the stego's cover (layout, quantization, luma untouched, header geome
 of both JPEGs, then both JPEGs deleted. New `detection/rapdet/perset.py`; new lot.sh stage
 `classify` trains FLD-ensemble detectors per geometry on image-grouped splits and gives each set
 its own out-of-fold result. `STREAM_CPU_CORES` gives the checkers cores of their own.
+
+Core numbers checked against the machine (2026-12-12): `STREAM_CPU_CORES` is now checked like
+`LOT_CPU_CORES` before anything starts, so a core the machine does not have stops the run with a
+clear message instead of every stream check failing with `taskset: ... Invalid argument`. The
+`resources` report shows the cores that are online (`nproc --all` can list many more on a VM, for
+CPUs it could hot-plug), and the run log warns when the stream check keeps failing.
