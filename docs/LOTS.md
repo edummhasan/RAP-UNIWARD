@@ -184,6 +184,42 @@ all five methods, extracts their features and deletes those JPEGs at once. Only 
 package exist. The detectors themselves are trained and tested across all images, so P_E and AUC
 exist only once every image of the lot has its features.
 
+## 4a-2. Per-set mode: every set finishes all its jobs before it is deleted
+
+A set is one {image, message, geometry}. With `PER_SET=true` (which switches stream mode on) each
+set goes through the whole chain on its own while the batch keeps embedding the next ones:
+
+1. **embed** - the batch writes the stego JPEG (the embedder has already extracted and
+   authenticated it);
+2. **independent extraction** - `run.sh extract` with only the PNG, the stego JPEG and the keys;
+3. **reference JPEG** - recreated with `run.sh export-reference` at the set's QF and geometry, and
+   checked to be this stego's cover: same layout and quantization, luma untouched, changes only
+   in chroma, frame-header geometry as expected (counts in `extraction_check.csv`);
+4. **detection features** - per-component DCTR of the reference and of the stego (float16, about
+   48 KB each; sets of one image, geometry and QF share one cover vector);
+5. **delete** both JPEGs (the stego's SHA-256 stays in the audit). A set whose extraction,
+   reference check or features failed is moved to `stego_failed/` instead and counts as failed.
+
+```bash
+scripts/lot.sh run 1 PER_SET=true STREAM_VERIFY_WORKERS=20 STREAM_CPU_CORES=96-127 \
+    STAGES=setup,embed,verify,numbers,classify,package,cleanup CLEANUP_FEATURES=true
+```
+
+Stage **classify** then trains FLD-ensemble detectors per geometry on all the lot's sets (image-
+grouped 50/50 splits, `DET_SPLITS`, default 10) and writes `perset/results/`:
+`REPORT_perset_v1.1.0.0.md` and `detection_perset_v1.1.0.0.csv` (P_E, AUC, detection rate at 5 %
+false alarms per geometry) and `detection_perset_sets_v1.1.0.0.csv` - each set's own result: in how
+many of the splits that tested its image its stego was flagged. A detector cannot be trained or
+judged on one set: it learns from many cover/stego pairs, so this last step needs all sets.
+
+This detects the thesis outputs themselves (RAP-UNIWARD against its own reference covers). The
+comparison with J-UNIWARD, UERD and SI-UNIWARD at equal payload is still the separate `detect`
+stage; add it to `STAGES` if you want both.
+
+Space per lot: about 12 GB of features at most (removed by `CLEANUP_FEATURES=true` after the report
+and package exist) plus about 2 GB of audit and logs; the JPEGs never pile up. Each checker worker
+needs `VERIFY_JAVA_HEAP` + about 1.5 GB; `scripts/lot.sh resources PER_SET=true` shows the total.
+
 ## 4b. Deleting the stego JPEGs when a lot is finished
 
 The stego JPEGs (124,250 per lot) are the only large files left once a lot is done: the detection

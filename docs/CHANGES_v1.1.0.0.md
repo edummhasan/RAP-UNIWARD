@@ -103,3 +103,12 @@ deletes it once it passed (moves failures to `stego_failed/`) and runs wrong-key
 again in full (old `.verified` files to `stego_superseded/`, because the batch refuses to overwrite
 them). `tools/verify_extraction.py --follow` does the incremental checks. `CLEANUP_FEATURES=true`
 lets cleanup delete the detection features. Cleanup removes links without touching their targets.
+
+### Per-set mode (12 December 2026)
+
+`PER_SET=true`: each set {image, message, geometry} is finished on its own while the batch embeds
+the next ones - independent extraction, its reference JPEG recreated with `export-reference` and
+checked as the stego's cover (layout, quantization, luma untouched, header geometry), DCTR features
+of both JPEGs, then both JPEGs deleted. New `detection/rapdet/perset.py`; new lot.sh stage
+`classify` trains FLD-ensemble detectors per geometry on image-grouped splits and gives each set
+its own out-of-fold result. `STREAM_CPU_CORES` gives the checkers cores of their own.

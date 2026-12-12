@@ -11,6 +11,9 @@
 #   e.g. scripts/lot.sh run 1-3 PNG_DIR=/data/png WORK=/data/lots LOT_CPU_CORES=0-29 LOT_JAVA_HEAP=64g
 #   STREAM=true: while the batch embeds, every output is extracted independently as soon as it is
 #   written and deleted once it passed, so the disk holds only outputs not yet checked.
+#   PER_SET=true: each set {image, message, geometry} is finished on its own: embedding, its reference
+#   JPEG, independent extraction, cover check and detection features; then both JPEGs are deleted.
+#   Stage 'classify' trains the detectors on all sets' features and gives each set its own result.
 #
 # Single stages:
 #   scripts/lot.sh prepare                 one time: keys file and Python environment
@@ -23,6 +26,7 @@
 #   scripts/lot.sh detect-pilot  X         detection study on the first DET_PILOT images (foreground)
 #   scripts/lot.sh detect        X         full detection study in the background: pipeline, classify, report
 #   scripts/lot.sh detect-status X         RUNNING or STOPPED, and the last log lines   (also: detect-stop)
+#   scripts/lot.sh classify      X         per-set mode: detectors per geometry from every set's features
 #   scripts/lot.sh package       X         zip the lot's results as RAP-UNIWARD-<VERSION>_message_lot_X.zip
 #   scripts/lot.sh cleanup       X         delete the lot's stego JPEGs once every stage has succeeded
 #                                          (DRY_RUN=true lists them first; FORCE_CLEANUP=true skips the checks)
@@ -41,7 +45,7 @@ VERSION="$(<VERSION)"
 SETTINGS="${LOT_SETTINGS:-$ROOT/config/lot.env}"
 
 die() { echo "lot.sh: $*" >&2; exit 2; }
-usage() { sed -n '2,37p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,41p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 [[ $# -ge 1 ]] || usage 2
 CMD="$1"; shift
@@ -56,7 +60,7 @@ OVERRIDABLE=(RESUME FORCE LOT_MSGS LOT_GEOMETRIES LOT_CPU_CORES LOT_JAVA_HEAP LO
   LOT_MEMORY_LIMIT_PERCENT VERIFY_SAMPLE VERIFY_WORKERS VERIFY_JAVA_HEAP WRONG_KEY_CONTROLS
   DET_WORKERS DET_JAVA_HEAP DET_CLASSIFY_WORKERS DET_GEOMETRIES DET_QFS DET_PILOT DET_MIN_IMAGES
   DET_SPLITS PACKAGE_STEGO PNG_DIR WORK KEYS_FILE RAPDET_VENV MSG_SOURCE LOT_SIZE
-  STAGES POLL_SECONDS REDO_DETECT LOG_DIR DRY_RUN FORCE_CLEANUP STREAM STREAM_VERIFY_WORKERS CONTROL_EVERY CLEANUP_FEATURES)
+  STAGES POLL_SECONDS REDO_DETECT LOG_DIR DRY_RUN FORCE_CLEANUP STREAM STREAM_VERIFY_WORKERS CONTROL_EVERY CLEANUP_FEATURES PER_SET STREAM_CPU_CORES)
 for kv in "$@"; do
   [[ "$kv" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || die "unexpected argument '$kv': give settings as NAME=value"
   [[ " ${OVERRIDABLE[*]} " == *" ${BASH_REMATCH[1]} "* ]] || die "unknown setting ${BASH_REMATCH[1]} (see config/lot.env.example)"
@@ -136,10 +140,14 @@ DET_JAVA_OPTS="-Djava.awt.headless=true -Xmx$DET_JAVA_HEAP $JVM_STABLE -XX:Activ
 EMBED_MB=$(( $(to_mb "$LOT_JAVA_HEAP") + JVM_OVERHEAD_MB ))
 VERIFY_MB=$(( VERIFY_WORKERS * ($(to_mb "$VERIFY_JAVA_HEAP") + JVM_OVERHEAD_MB) ))
 DET_MB=$(( DET_WORKERS * ($(to_mb "$DET_JAVA_HEAP") + JVM_OVERHEAD_MB + DET_PY_MB) ))
+PER_SET="${PER_SET:-false}"
 STREAM="${STREAM:-false}"
+[[ "$PER_SET" == true ]] && STREAM=true
 STREAM_VERIFY_WORKERS="${STREAM_VERIFY_WORKERS:-8}"
 STREAM_JAVA_OPTS="-Djava.awt.headless=true -Xmx$VERIFY_JAVA_HEAP -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError -XX:ActiveProcessorCount=1"
 STREAM_MB=$(( STREAM_VERIFY_WORKERS * ($(to_mb "$VERIFY_JAVA_HEAP") + JVM_OVERHEAD_MB) ))
+[[ "$PER_SET" == true ]] && STREAM_MB=$(( STREAM_MB + STREAM_VERIFY_WORKERS * 1024 ))   # + Python features
+CLASSIFY_MB=$(( 4096 + ${DET_CLASSIFY_WORKERS:-$DET_WORKERS} * 2048 ))
 gb() { awk -v m="$1" 'BEGIN { printf "%.1f GB", m / 1024 }'; }
 memory_guard() {  # stage planned_mb
   local allowed=$(( MEM_AVAIL_MB * LIMIT_PCT / 100 ))
@@ -215,10 +223,14 @@ stream_pass() {  # one incremental extraction check of new outputs; "final" adds
   [[ "${1:-}" == final ]] && final=(--final)
   [[ -f "$LOT_DIR/records/audit_final_qf.csv" ]] || return 0
   [[ -n "${RAP_ENC_KEY:-}" && -n "${RAP_XOR_KEY:-}" && -n "${RAP_STC_KEY:-}" ]] || need_keys
-  JAVA_OPTS="$STREAM_JAVA_OPTS" run_limited python3 tools/verify_extraction.py --follow --delete-passed \
-    --audit "$LOT_DIR/records/audit_final_qf.csv" --out "$LOT_DIR/verification" --png-dir "$PNG_DIR" \
-    --workers "$STREAM_VERIFY_WORKERS" --control-every "${CONTROL_EVERY:-1000}" --label "$NAME" \
-    "${final[@]}" || rc=$?
+  local py=python3 perset=()
+  if [[ "$PER_SET" == true ]]; then need_python; py="$PY"; perset=(--per-set "$LOT_DIR/perset/features"); fi
+  # the checkers may have cores of their own (STREAM_CPU_CORES), so they do not slow the embedding
+  JAVA_OPTS="$STREAM_JAVA_OPTS" PYTHONPATH="$ROOT/detection" nice -n "$LOT_NICE" \
+    taskset -c "${STREAM_CPU_CORES:-$CORES_LIST}" "$py" tools/verify_extraction.py \
+    --follow --delete-passed --audit "$LOT_DIR/records/audit_final_qf.csv" --out "$LOT_DIR/verification" \
+    --png-dir "$PNG_DIR" --workers "$STREAM_VERIFY_WORKERS" --control-every "${CONTROL_EVERY:-1000}" \
+    --label "$NAME" "${perset[@]}" "${final[@]}" || rc=$?
   return $rc
 }
 pending_input() {  # PNG folder for the batch: PNG_DIR, or links to the images not yet finished
@@ -310,6 +322,12 @@ run_one_lot() {  # all stages of one lot; returns 1 if the lot cannot go on
         else
           "$SELF" _detect "$LOT" || rc=$?
         fi ;;
+      classify)
+        if [[ -f "$LOT_DIR/perset/results/REPORT_perset_v$VERSION.md" && "${REDO_DETECT:-false}" != true ]]; then
+          echo "per-set detection report already there, skipped (REDO_DETECT=true runs it again)"
+        else
+          "$SELF" classify "$LOT" || rc=$?
+        fi ;;
       package) "$SELF" package "$LOT" || rc=$? ;;
       cleanup) "$SELF" cleanup "$LOT" || rc=$? ;;
     esac
@@ -334,7 +352,7 @@ run)
   [[ -z "${LOT_MSGS:-}" || ${#lots[@]} -eq 1 ]] || die "LOT_MSGS can only be given with one lot"
   stages="${STAGES:-setup,embed,verify,numbers,detect,package}"
   for s in ${stages//,/ }; do
-    [[ " setup embed verify numbers detect package cleanup " == *" $s "* ]] || die "unknown stage '$s' in STAGES"
+    [[ " setup embed verify numbers classify detect package cleanup " == *" $s "* ]] || die "unknown stage '$s' in STAGES"
   done
   [[ -d "$PNG_DIR" ]] || die "PNG_DIR=$PNG_DIR does not exist (set it in $SETTINGS or as PNG_DIR=...)"
   mkdir -p "$RUN_LOGS"
@@ -424,7 +442,9 @@ resources)
   printf '%-11s %-52s %s\n' embedding "1 Java, heap $LOT_JAVA_HEAP, $NCORES cores" "$(gb "$EMBED_MB")"
   printf '%-11s %-52s %s\n' verify "$VERIFY_WORKERS Java, heap $VERIFY_JAVA_HEAP, $(share "$VERIFY_WORKERS") core(s) each" "$(gb "$VERIFY_MB")"
   printf '%-11s %-52s %s\n' detection "$DET_WORKERS workers, Java heap $DET_JAVA_HEAP + Python, $(share "$DET_WORKERS") core(s) each" "$(gb "$DET_MB")"
-  [[ "$STREAM" == true ]] && printf '%-11s %-52s %s\n' "+ stream" "$STREAM_VERIFY_WORKERS Java extractions beside the embedding, heap $VERIFY_JAVA_HEAP" "$(gb "$STREAM_MB")"
+  [[ "$STREAM" == true ]] && printf '%-11s %-52s %s\n' "+ stream" "$STREAM_VERIFY_WORKERS set checks beside the embedding, heap $VERIFY_JAVA_HEAP$([[ "$PER_SET" == true ]] && echo ' + features')" "$(gb "$STREAM_MB")"
+  [[ "$STREAM" == true ]] && echo "            checkers on cores ${STREAM_CPU_CORES:-$CORES_LIST (shared with the embedding; STREAM_CPU_CORES gives them their own)}"
+  [[ "$PER_SET" == true ]] && printf '%-11s %-52s %s\n' classify "${DET_CLASSIFY_WORKERS:-$DET_WORKERS} detector trainings at a time" "$(gb "$CLASSIFY_MB")"
   echo
   [[ "$STREAM" == true ]] && EMBED_MB=$(( EMBED_MB + STREAM_MB ))
   for s in "embedding $EMBED_MB" "verify $VERIFY_MB" "detection $DET_MB"; do
@@ -619,6 +639,14 @@ detect)
   echo "after an interruption run the same command again: finished images are kept"
   ;;
 
+classify)  # per-set mode: detectors per geometry from every set's features
+  need_setup; need_python
+  [[ -f "$LOT_DIR/verification/extraction_check.csv" ]] || die "no per-set records yet: run the embedding with PER_SET=true"
+  memory_guard "classify" "$CLASSIFY_MB"
+  PYTHONPATH="$ROOT/detection" run_limited "$PY" -m rapdet.perset classify --lot "$LOT_DIR" \
+    --splits "${DET_SPLITS:-10}" --workers "${DET_CLASSIFY_WORKERS:-$DET_WORKERS}" --min-images "${DET_MIN_IMAGES:-20}"
+  ;;
+
 _detect)  # detection pipeline, classifiers and report in the foreground (used by 'detect' and 'run')
   need_setup; need_python; study_resources
   memory_guard "detection" "$DET_MB"
@@ -667,6 +695,8 @@ for p in sorted(lot.rglob("*")):
         continue
     if rel.parts[0] == "detection" and len(rel.parts) > 1 and rel.parts[1] in skip_dirs:
         continue
+    if rel.parts[:2] == ("perset", "features"):      # per-set features: large; rebuilt only by a new run
+        continue
     if rel.parts[0] == "stego" and p.name.endswith(".jpg") and not stego:
         continue
     files.append((p, rel))
@@ -681,7 +711,8 @@ for p, rel in files:
         for b in iter(lambda: fh.read(1 << 20), b""): h.update(b)
     sums.append(f"{h.hexdigest()}  {lot.name}/{rel.as_posix()}")
 summaries = ["paper_numbers/SUMMARY.md", "paper_numbers_thesis_same_messages/SUMMARY.md",
-             "verification/SUMMARY.md", f"detection/results/REPORT_v{version}.md"]
+             "verification/SUMMARY.md", f"perset/results/REPORT_perset_v{version}.md",
+             f"detection/results/REPORT_v{version}.md"]
 readme = [f"{lot.name} - RAP-UNIWARD {version} results package",
           f"made {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M} UTC", "",
           (lot / "lot.info").read_text(), "Contents:",
@@ -730,6 +761,9 @@ sys.exit(1 if bad else 0)
 EOF
   then problems+=("the extraction check found failures (verification/SUMMARY.md)"); fi
   [[ -f "$LOT_DIR/paper_numbers/SUMMARY.md" ]] || problems+=("no paper tables (scripts/lot.sh numbers $LOT)")
+  if [[ -d "$LOT_DIR/perset" ]]; then
+    [[ -f "$LOT_DIR/perset/results/REPORT_perset_v$VERSION.md" ]] || problems+=("no per-set detection report yet (scripts/lot.sh classify $LOT)")
+  fi
   if [[ -d "$LOT_DIR/detection" ]]; then
     [[ -f "$LOT_DIR/detection/results/REPORT_v$VERSION.md" ]] || problems+=("detection has no report yet")
     pid_alive "$LOT_LOGS/detection/detection.pid" && problems+=("detection is still running")
@@ -750,8 +784,8 @@ from pathlib import Path
 lot, dry, features = Path(sys.argv[1]), sys.argv[2] == "true", sys.argv[3] == "true"
 targets = [p for p in (lot / "stego").glob("*.jpg")]
 subs = ["detection/jpegs", "detection/tmp", "cache", "input_pending"]
-if features:   # detection features: only needed to retrain the detectors (rerun detection to rebuild)
-    subs.append("detection/features")
+if features:   # detection features: only needed to retrain the detectors
+    subs += ["detection/features", "perset/features"]
 for sub in subs:
     d = lot / sub
     if d.is_dir():
@@ -808,7 +842,7 @@ EOF
   fi
   pidf="$LOT_LOGS/detection/detection.pid"
   pid_alive "$pidf" && echo "  detection: RUNNING (pid $(<"$pidf"))" || echo "  detection: not running"
-  for s in verification/SUMMARY.md paper_numbers/SUMMARY.md detection/results/REPORT_v$VERSION.md; do
+  for s in verification/SUMMARY.md paper_numbers/SUMMARY.md perset/results/REPORT_perset_v$VERSION.md detection/results/REPORT_v$VERSION.md; do
     [[ -f "$LOT_DIR/$s" ]] && echo "  done: $s" || echo "  not yet: $s"
   done
   zipf="$WORK/packages/RAP-UNIWARD-${VERSION}_${NAME}.zip"

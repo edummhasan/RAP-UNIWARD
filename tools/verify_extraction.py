@@ -174,6 +174,10 @@ def main(argv=None) -> int:
                     help="with --follow: wrong-key control on about 1 in N checked outputs")
     ap.add_argument("--final", action="store_true",
                     help="with --follow: last pass; adds the audit's status counts and sets the exit status")
+    ap.add_argument("--per-set", type=Path, metavar="DIR",
+                    help="with --follow: per-set mode - after a passed extraction, recreate the set's "
+                         "reference JPEG, check it is the stego's cover, store DCTR features of both in DIR, "
+                         "then delete (needs the detection environment: PYTHONPATH=detection)")
     ap.add_argument("--png-dir", type=Path,
                     help="find each PNG as <png-dir>/<image id>.png instead of the audit's image_path")
     a = ap.parse_args(argv)
@@ -262,7 +266,9 @@ def main(argv=None) -> int:
 # ---- stream mode ---------------------------------------------------------------------------------
 CHECK_FIELDS = ["image", "message", "geometry", "audit_qf", "completed_utc", "stego_path", "stego_sha_ok",
                 "exit_code", "recovered_geometry", "recovered_qf", "bytes_ok", "message_sha_ok", "seconds",
-                "result", "reason", "stego_after", "log_tail"]
+                "result", "reason", "stego_after", "reference_status", "reference_qf", "header_geometry",
+                "changes_y", "changes_cb", "changes_cr", "cover_feature", "stego_feature", "set_seconds",
+                "log_tail"]
 CONTROL_FIELDS = ["image", "message", "geometry", "wrong_key", "exit_code", "wrote_output", "seconds",
                   "result", "log_tail"]
 
@@ -314,6 +320,12 @@ def follow_pass(a, env) -> int:
                 row = {**row, "image_path": str(p)}
         res = check_one(row, env, a.timeout)
         res["completed_utc"] = row.get("completed_utc", "")
+        if a.per_set and res["result"] == "PASS":
+            from rapdet import perset            # detection environment (sealwatch, jpeglib)
+            ps = perset.process_set(row, row["image_path"], a.per_set, env, ROOT / "run.sh", a.timeout)
+            res.update(ps)
+            if ps.get("reference_status") != "OK":   # keep the set for inspection; it counts as failed
+                res["result"], res["reason"] = "FAIL", "reference/features: " + ps.get("reference_status", "")
         ctrl = None
         key = f"{row['image_id_text']}|{row['message_id_text']}|{row['sampling_geometry']}"
         stego = Path(row["output_path"])
@@ -372,7 +384,9 @@ def follow_pass(a, env) -> int:
               f"* **Passed: {len(latest) - len(bad)} / {len(latest)}**",
               f"* **Wrong-key controls rejected by authentication: {len(allc) - len(badc)} / {len(allc)}** "
               f"(about 1 in {a.control_every} outputs; encryption, XOR and STC key in turn)",
-              "* Passed outputs were deleted after their check" if a.delete_passed else "* Outputs kept",
+              ("* Per-set mode: for each passed set the reference JPEG was recreated, checked as the stego's "
+              "cover and turned into features with the stego; both JPEGs were then deleted") if a.per_set else
+             ("* Passed outputs were deleted after their check" if a.delete_passed else "* Outputs kept"),
               "  (their SHA-256 stays in the audit and the .verified files); failed ones are in stego_failed/.",
               "", "| Geometry | Checked | Passed | Failed |", "|---|---|---|---|"]
     for g in sorted(per):
