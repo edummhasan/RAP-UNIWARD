@@ -81,7 +81,7 @@ scripts/background.sh status       # or: tail | stop
 After the run:
 
 ```bash
-pip install duckdb pandas numpy
+pip install pandas numpy
 python3 tools/paper_numbers.py --audit results/v1.1.0.0/audit_final_qf.csv --dedupe latest \
     --out results/v1.1.0.0/paper_numbers
 ```

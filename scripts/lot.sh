@@ -182,7 +182,13 @@ need_keys() {
   local k; for k in RAP_ENC_KEY RAP_XOR_KEY RAP_STC_KEY; do [[ -n "${!k:-}" ]] || die "$k missing in $KEYS_FILE"; done
   export RAP_ENC_KEY RAP_XOR_KEY RAP_STC_KEY
 }
-need_python() { [[ -x "$PY" ]] || die "Python environment $RAPDET_VENV missing: scripts/lot.sh prepare"; }
+# py_ok: the detection environment exists and its packages load (a package built for a newer CPU
+# stops with "Illegal instruction"; a half-finished install misses modules)
+py_ok() { [[ -x "$PY" ]] && "$PY" -c "import numpy, scipy, pandas, sklearn, jpeglib, conseal, sealwatch" >/dev/null 2>&1; }
+need_python() {
+  [[ -x "$PY" ]] || die "Python environment $RAPDET_VENV missing: scripts/lot.sh prepare"
+  py_ok || die "the Python environment $RAPDET_VENV cannot load its detection packages. Run scripts/lot.sh prepare; if that does not help, see which import fails: $PY -c 'import numpy, scipy, pandas, sklearn, jpeglib, conseal, sealwatch'"
+}
 batch_env() {
   export CONTROL_DIR="$LOT_LOGS/embedding"
   export INPUT_DIR="$PNG_DIR" MSG_DIR="$LOT_DIR/messages" OUTPUT_DIR="$LOT_DIR/stego"
@@ -393,9 +399,13 @@ _run)  # the background job started by 'run'
   export RUN_STAGES="${RUN_STAGES:-setup,embed,verify,numbers,detect,package}"
   RUN_LOTS="$LOT"
   stamp "run started on $(hostname): lots $RUN_LOTS, stages $RUN_STAGES"
-  if [[ ! -f "$KEYS_FILE" || ! -x "$PY" ]]; then
-    stamp "keys file or Python environment missing: running prepare"
+  if [[ ! -f "$KEYS_FILE" ]] || ! py_ok; then
+    stamp "keys file or Python environment missing or incomplete: running prepare"
     "$SELF" prepare
+  fi
+  if [[ "$PER_SET" == true ]] && ! py_ok; then   # per-set checks need it from the first output on
+    stamp "RUN STOPPED: the Python environment $RAPDET_VENV cannot load its detection packages (see above)"
+    exit 1
   fi
   lots_text="$(expand_lots "$LOT")" || exit 2
   for L in $lots_text; do
@@ -446,7 +456,7 @@ for n in ("RAP_ENC_KEY", "RAP_XOR_KEY", "RAP_STC_KEY"): print(f"export {n}={secr
   fi
   if [[ ! -x "$PY" ]]; then python3 -m venv "$RAPDET_VENV"; fi
   "$PY" -m pip install -q --upgrade pip
-  "$PY" -m pip install -q -r detection/requirements.txt duckdb
+  "$PY" -m pip install -q -r detection/requirements.txt
   echo "python: $RAPDET_VENV ready"
   ;;
 

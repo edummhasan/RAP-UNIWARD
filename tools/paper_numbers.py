@@ -22,7 +22,7 @@ by the evaluation). A new run's ledger (results/v<VERSION>/audit_final_qf.csv) a
 row each time a condition is repeated; pass --dedupe latest (or earliest) for it. The
 historical earliest-attempt counts are in dataset/reports/superseded_outcomes.csv.
 
-    pip install duckdb pandas numpy
+    pip install pandas numpy
     python3 tools/paper_numbers.py --audit dataset/runtime-log-data/01_SELECTED_AUDIT.csv \
         --out results/paper_numbers [--bootstrap 5000] [--seed 20261208]
     python3 tools/paper_numbers.py --audit results/v1.1.0.0/audit_final_qf.csv --dedupe latest \
@@ -41,19 +41,30 @@ import pandas as pd
 GEOMETRIES = ["4:4:4", "4:2:2", "4:2:0", "4:4:0", "4:1:1", "4:4:1", "4:1:0"]
 
 
+# audit column -> (name here, numeric type or None for text). Read with pandas only: no duckdb,
+# whose wheels need AVX/AVX2 and stop with "Illegal instruction" on CPUs (or VM CPU models) without.
+COLUMNS = {"image_id_text": ("image", None), "message_id_text": ("message", None),
+           "sampling_geometry": ("geometry", None), "status": ("status", None),
+           "terminal_qf": ("qf", "Int32"), "reference_stego_psnr": ("ref_psnr", "float64"),
+           "png_stego_psnr": ("png_psnr", "float64"),
+           "terminal_qf_stc_total_changed_elements": ("changes", "Int64"),
+           "input_message_bytes": ("message_bytes", "Int64"), "completed_utc": ("completed_utc", None)}
+
+
 def load(audit: Path, dedupe: str | None) -> pd.DataFrame:
-    import duckdb
-    q = f"""
-        select image_id_text as image, message_id_text as message, sampling_geometry as geometry,
-               status, try_cast(terminal_qf as integer) as qf,
-               try_cast(reference_stego_psnr as double) as ref_psnr,
-               try_cast(png_stego_psnr as double) as png_psnr,
-               try_cast(terminal_qf_stc_total_changed_elements as bigint) as changes,
-               try_cast(input_message_bytes as bigint) as message_bytes,
-               completed_utc
-        from read_csv('{audit.as_posix()}', all_varchar=true, header=true)
-    """
-    d = duckdb.connect().execute(q).df()
+    header = pd.read_csv(audit, nrows=0).columns
+    missing = [c for c in COLUMNS if c not in header]
+    if missing:
+        raise SystemExit(f"{audit}: columns missing: {', '.join(missing)}")
+    d = pd.read_csv(audit, usecols=list(COLUMNS), dtype=str, keep_default_na=False, na_values=[""],
+                    engine="c", low_memory=False)
+    d = d[list(COLUMNS)].rename(columns={k: v[0] for k, v in COLUMNS.items()})
+    for name, kind in COLUMNS.values():
+        if kind:          # like SQL try_cast: anything that is not a number becomes missing
+            num = pd.to_numeric(d[name].str.strip(), errors="coerce")
+            if kind.startswith("Int"):
+                num = num.where(num == num.round())
+            d[name] = num.astype(kind)
     d["ok"] = (d.status == "VERIFIED_SUCCESS").astype(np.int8)
     key = ["image", "message", "geometry"]
     dup = int(d.duplicated(key).sum())

@@ -126,3 +126,10 @@ records it. In stream mode, sets whose earlier check failed only for that reason
 stego_failed/ and checked again automatically. The latest check of each set counts in the summary,
 in `classify` and now also in the `cleanup` gate, which no longer stops when no wrong-key control has
 run yet.
+
+No duckdb; Python environment checked before a run (2026-12-13): `tools/paper_numbers.py` reads
+the audit with pandas instead of duckdb (same tables, checked file by file against the duckdb
+version). Current duckdb wheels need AVX/AVX2 and stop with `Illegal instruction` on CPUs, or VM
+CPU models, without them; `prepare` no longer installs duckdb. lot.sh checks that the detection
+packages load (not only that the environment exists): a run repairs an incomplete environment
+with `prepare` and, in per-set mode, stops at the start if the packages still cannot load.
