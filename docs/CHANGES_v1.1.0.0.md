@@ -118,3 +118,11 @@ Core numbers checked against the machine (2026-12-12): `STREAM_CPU_CORES` is now
 clear message instead of every stream check failing with `taskset: ... Invalid argument`. The
 `resources` report shows the cores that are online (`nproc --all` can list many more on a VM, for
 CPUs it could hot-plug), and the run log warns when the stream check keeps failing.
+
+Out-of-memory retry in the checks (2026-12-12): an extraction or reference export that stops with
+`java.lang.OutOfMemoryError` (large images in 4:4:4 with the 2g checker heap) runs once more with a
+bigger heap (4 x the -Xmx, at least 8g, at most 32g); column `heap_retry` of extraction_check.csv
+records it. In stream mode, sets whose earlier check failed only for that reason are taken back from
+stego_failed/ and checked again automatically. The latest check of each set counts in the summary,
+in `classify` and now also in the `cleanup` gate, which no longer stops when no wrong-key control has
+run yet.

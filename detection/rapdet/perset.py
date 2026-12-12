@@ -45,6 +45,30 @@ def _geom_code(label: str) -> str:            # "4:2:0" -> "420"
     return label.replace(":", "")
 
 
+def _run(cmd: list, env: dict, timeout: int):
+    try:
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout + p.stderr
+    except subprocess.TimeoutExpired:
+        return -9, f"timeout after {timeout} s"
+
+
+def _bigger_heap(env: dict):
+    """As tools/verify_extraction.py: 4 x the -Xmx of JAVA_OPTS, at least 8g, at most 32g."""
+    import re
+    opts = env.get("JAVA_OPTS", "")
+    found = re.findall(r"-Xmx(\d+)([gGmMkK]?)", opts)
+    cur = 2048
+    if found:
+        n, unit = int(found[-1][0]), found[-1][1].lower()
+        cur = {"g": n * 1024, "m": n, "k": max(1, n // 1024)}.get(unit, max(1, n // (1024 * 1024)))
+    new = min(max(cur * 4, 8192), 32768)
+    if new <= cur:
+        return None
+    label = f"-Xmx{new // 1024}g"
+    return {**env, "JAVA_OPTS": (re.sub(r"-Xmx\S+", "", opts) + " " + label).strip()}, label
+
+
 def process_set(row: dict, png: str, feature_dir: Path, env: dict, run_sh: Path, timeout: int = 3600) -> dict:
     """Reference export, cover check and features for one set whose extraction passed."""
     t0 = time.monotonic()
@@ -60,11 +84,12 @@ def process_set(row: dict, png: str, feature_dir: Path, env: dict, run_sh: Path,
         e = {**env, "RAP_TRUE_PARALLEL_CACHE": "false", "RAP_PREPARED_CACHE_DIR": str(Path(tmp) / "cache")}
         cmd = [str(run_sh), "export-reference", "--png", png, "--out", str(ref), "--qf", str(qf),
                "--geometryMode", g]
-        try:
-            p = subprocess.run(cmd, env=e, capture_output=True, text=True, timeout=timeout)
-            code, text = p.returncode, p.stdout + p.stderr
-        except subprocess.TimeoutExpired:
-            code, text = -9, f"timeout after {timeout} s"
+        code, text = _run(cmd, e, timeout)
+        if "OutOfMemoryError" in text:          # large image: once more with a bigger Java heap
+            big = _bigger_heap(e)
+            if big:
+                code, text = _run(cmd, big[0], timeout)
+                out["heap_retry"] = big[1]
         if code != 0 or not ref.is_file():
             tail = [l for l in text.splitlines() if l.strip() and not l.startswith("Picked up")][-1:]
             return {**out, "reference_status": f"ERROR (export exit {code}) {' '.join(tail)[-200:]}"}

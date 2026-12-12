@@ -21,7 +21,9 @@ Wrong-key controls repeat a few extractions with one key replaced by a random ke
 geometry has fewer); --sample all checks every verified condition. The keys are read
 from RAP_ENC_KEY, RAP_XOR_KEY and RAP_STC_KEY. JAVA_OPTS is passed to every extraction
 (default here: -Djava.awt.headless=true -Xmx2g). Each extraction uses its own temporary
-RAP_PREPARED_CACHE_DIR, so parallel extractions cannot disturb one another.
+RAP_PREPARED_CACHE_DIR, so parallel extractions cannot disturb one another. An extraction that
+stops because Java ran out of memory (large images, 4:4:4) is run once more with a bigger heap
+(4 x the -Xmx of JAVA_OPTS, at least 8g, at most 32g); the column heap_retry records it.
 
 Writes <out>/extraction_check.csv, <out>/wrong_key_control.csv and <out>/SUMMARY.md.
 Exit status 1 if any check fails or a wrong-key control is accepted.
@@ -35,7 +37,9 @@ import datetime
 import hashlib
 import os
 import random
+import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -68,7 +72,38 @@ def load_audit(path: Path) -> list[dict]:
     return list(latest.values())
 
 
+def _xmx_mb(opts: str) -> int | None:
+    found = re.findall(r"-Xmx(\d+)([gGmMkK]?)", opts or "")
+    if not found:
+        return None
+    n, unit = int(found[-1][0]), found[-1][1].lower()
+    return {"g": n * 1024, "m": n, "k": max(1, n // 1024)}.get(unit, max(1, n // (1024 * 1024)))
+
+
+def bigger_heap(env: dict):
+    """(env with a bigger -Xmx, label) for a retry after OutOfMemoryError, or None if already at the cap."""
+    opts = env.get("JAVA_OPTS", "")
+    cur = _xmx_mb(opts) or 2048
+    new = min(max(cur * 4, 8192), 32768)
+    if new <= cur:
+        return None
+    label = f"-Xmx{new // 1024}g"
+    return {**env, "JAVA_OPTS": (re.sub(r"-Xmx\S+", "", opts) + " " + label).strip()}, label
+
+
 def extract(row: dict, env: dict, timeout: int) -> dict:
+    """run.sh extract once; if Java ran out of memory, once more with a bigger heap."""
+    x = _extract_once(row, env, timeout)
+    if "OutOfMemoryError" in x["text"]:
+        big = bigger_heap(env)
+        if big:
+            x = _extract_once(row, big[0], timeout)
+            x["heap_retry"] = big[1]
+    x.pop("text")
+    return x
+
+
+def _extract_once(row: dict, env: dict, timeout: int) -> dict:
     stego = Path(row["output_path"])
     with tempfile.TemporaryDirectory(prefix="rapx_") as tmp:
         out = Path(tmp) / "recovered.msg"
@@ -95,7 +130,8 @@ def extract(row: dict, env: dict, timeout: int) -> dict:
     errors = [l for l in lines if "Exception" in l or "Could not" in l or "rror" in l]
     tail = (errors[0] if errors else " | ".join(lines))[-300:]
     rejected = "PayloadRecoveryRejectedException" in text or "Could not recover and authenticate" in text
-    return dict(code=code, data=data, seconds=round(seconds, 2), tail=tail, auth_rejected=rejected, **found)
+    return dict(code=code, data=data, seconds=round(seconds, 2), tail=tail, auth_rejected=rejected, text=text,
+                **found)
 
 
 def check_one(row: dict, env: dict, timeout: int) -> dict:
@@ -123,6 +159,7 @@ def check_one(row: dict, env: dict, timeout: int) -> dict:
     return {**res, "stego_sha_ok": stego_ok, "exit_code": x["code"],
             "recovered_geometry": x.get("geometry", ""), "recovered_qf": x.get("qf", ""),
             "bytes_ok": bytes_ok, "message_sha_ok": msg_sha_ok, "seconds": x["seconds"],
+            "heap_retry": x.get("heap_retry", ""),
             "result": "PASS" if not reasons else "FAIL", "reason": "; ".join(reasons),
             "log_tail": "" if not reasons else x["tail"]}
 
@@ -268,13 +305,27 @@ CHECK_FIELDS = ["image", "message", "geometry", "audit_qf", "completed_utc", "st
                 "exit_code", "recovered_geometry", "recovered_qf", "bytes_ok", "message_sha_ok", "seconds",
                 "result", "reason", "stego_after", "reference_status", "reference_qf", "header_geometry",
                 "changes_y", "changes_cb", "changes_cr", "cover_feature", "stego_feature", "set_seconds",
-                "log_tail"]
+                "heap_retry", "log_tail"]
 CONTROL_FIELDS = ["image", "message", "geometry", "wrong_key", "exit_code", "wrote_output", "seconds",
                   "result", "log_tail"]
 
 
 def _append(path: Path, fields: list, rows: list) -> None:
     new = not path.exists()
+    if not new:                                     # keep the file's columns; add ones it lacks (older release)
+        with open(path, newline="", encoding="utf-8") as fh:
+            header = next(csv.reader(fh), [])
+        missing = [f for f in fields if f not in header]
+        if missing:
+            old = _read(path)
+            header = header + missing
+            tmp = path.with_name(path.name + ".tmp")
+            with open(tmp, "w", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=header, restval="", extrasaction="ignore")
+                w.writeheader()
+                w.writerows(old)
+            os.replace(tmp, path)
+        fields = header
     with open(path, "a", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields, restval="", extrasaction="ignore")
         if new:
@@ -287,6 +338,38 @@ def _read(path: Path) -> list:
         return []
     with open(path, newline="", encoding="utf-8") as fh:
         return list(csv.DictReader(fh))
+
+
+def recheck_rows(a, checks: list) -> list:
+    """Audit rows of sets whose latest check failed only because Java ran out of memory, with the stego
+    moved back from stego_failed/; each is checked once more with a bigger heap (marked heap_retry)."""
+    if not a.delete_passed:
+        return []
+    latest = {}
+    for r in checks:
+        k = (r["image"], r["message"], r["geometry"])
+        if k not in latest or r["completed_utc"] >= latest[k]["completed_utc"]:
+            latest[k] = r
+    want = {(k, r["completed_utc"]) for k, r in latest.items()
+            if r["result"] != "PASS" and not r.get("heap_retry")
+            and "OutOfMemoryError" in (r.get("log_tail") or "") + (r.get("reason") or "")
+            + (r.get("reference_status") or "")}
+    if not want:
+        return []
+    rows = []
+    with open(a.audit, newline="", encoding="utf-8") as fh:
+        for r in csv.DictReader(fh):
+            k = ((r["image_id_text"], r["message_id_text"], r["sampling_geometry"]), r.get("completed_utc", ""))
+            if k not in want or r.get("status") != "VERIFIED_SUCCESS":
+                continue
+            want.discard(k)
+            out = Path(r["output_path"])
+            failed = out.parent.parent / "stego_failed" / out.name
+            if failed.is_file() and not out.exists():
+                shutil.move(str(failed), str(out))
+            if out.is_file():
+                rows.append({**r, "_recheck": True})
+    return rows
 
 
 def follow_pass(a, env) -> int:
@@ -309,27 +392,36 @@ def follow_pass(a, env) -> int:
     new_rows = [r for r in csv.DictReader(io.StringIO(state["header"] + data[:cut].decode("utf-8")))
                 if r.get("status") == "VERIFIED_SUCCESS"]
     check_csv, ctrl_csv = a.out / "extraction_check.csv", a.out / "wrong_key_control.csv"
-    done = {(r["image"], r["message"], r["geometry"], r["completed_utc"]) for r in _read(check_csv)}
+    checks = _read(check_csv)
+    done = {(r["image"], r["message"], r["geometry"], r["completed_utc"]) for r in checks}
     todo = [r for r in new_rows if (r["image_id_text"], r["message_id_text"], r["sampling_geometry"],
                                     r.get("completed_utc", "")) not in done]
+    todo += recheck_rows(a, checks)
+    big = bigger_heap(env)
 
     def task(row):
+        retry = row.pop("_recheck", False)
+        e = big[0] if retry and big else env
         if a.png_dir:
             p = a.png_dir / f"{row['image_id_text']}.png"
             if p.is_file():
                 row = {**row, "image_path": str(p)}
-        res = check_one(row, env, a.timeout)
+        res = check_one(row, e, a.timeout)
         res["completed_utc"] = row.get("completed_utc", "")
+        if retry:
+            res["heap_retry"] = res.get("heap_retry") or (big[1] if big else "recheck")
         if a.per_set and res["result"] == "PASS":
             from rapdet import perset            # detection environment (sealwatch, jpeglib)
-            ps = perset.process_set(row, row["image_path"], a.per_set, env, ROOT / "run.sh", a.timeout)
+            ps = perset.process_set(row, row["image_path"], a.per_set, e, ROOT / "run.sh", a.timeout)
+            res["heap_retry"] = res.get("heap_retry") or ps.pop("heap_retry", "")
             res.update(ps)
             if ps.get("reference_status") != "OK":   # keep the set for inspection; it counts as failed
                 res["result"], res["reason"] = "FAIL", "reference/features: " + ps.get("reference_status", "")
         ctrl = None
         key = f"{row['image_id_text']}|{row['message_id_text']}|{row['sampling_geometry']}"
         stego = Path(row["output_path"])
-        if a.control_every > 0 and zlib.crc32(key.encode()) % a.control_every == 0 and stego.is_file():
+        if not retry and a.control_every > 0 and zlib.crc32(key.encode()) % a.control_every == 0 \
+                and stego.is_file():
             ctrl = control_one(row, env, KEYS[zlib.crc32(key.encode()) // a.control_every % 3], a.timeout)
         res["stego_after"] = "kept"
         if stego.is_file() and a.delete_passed:
@@ -339,7 +431,7 @@ def follow_pass(a, env) -> int:
             else:
                 failed = stego.parent.parent / "stego_failed"
                 failed.mkdir(exist_ok=True)
-                shutil.move(str(stego), failed / stego.name)
+                shutil.move(str(stego), str(failed / stego.name))
                 res["stego_after"] = "moved to stego_failed/"
         return res, ctrl
 
@@ -357,8 +449,9 @@ def follow_pass(a, env) -> int:
     state["offset"] = start + cut
     state_path.write_text(json.dumps(state))
     fails = sum(r["result"] != "PASS" for r in results)
-    print(f"stream check: {len(todo)} new outputs checked, {fails} failed, {len(ctrls)} wrong-key controls",
-          flush=True)
+    rechecked = sum(bool(r.get("heap_retry")) for r in results)
+    print(f"stream check: {len(todo)} new outputs checked, {fails} failed, {len(ctrls)} wrong-key controls"
+          + (f", {rechecked} with a bigger Java heap" if rechecked else ""), flush=True)
 
     # summary of everything checked so far (latest check per condition)
     latest = {}

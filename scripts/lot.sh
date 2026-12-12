@@ -774,8 +774,15 @@ cleanup)
 import csv, sys
 from pathlib import Path
 d = Path(sys.argv[1])
-bad = [r for r in csv.DictReader(open(d / "extraction_check.csv")) if r["result"] != "PASS"]
-bad += [r for r in csv.DictReader(open(d / "wrong_key_control.csv")) if not r["result"].startswith("REJECTED")]
+csv.field_size_limit(sys.maxsize)
+latest = {}   # the latest check of each set counts (a set re-checked after a failure may have passed)
+for r in csv.DictReader(open(d / "extraction_check.csv", newline="")):
+    k = (r["image"], r["message"], r["geometry"])
+    if k not in latest or r.get("completed_utc", "") >= latest[k].get("completed_utc", ""):
+        latest[k] = r
+bad = [r for r in latest.values() if r["result"] != "PASS"]
+if (d / "wrong_key_control.csv").is_file():
+    bad += [r for r in csv.DictReader(open(d / "wrong_key_control.csv")) if not r["result"].startswith("REJECTED")]
 sys.exit(1 if bad else 0)
 EOF
   then problems+=("the extraction check found failures (verification/SUMMARY.md)"); fi
