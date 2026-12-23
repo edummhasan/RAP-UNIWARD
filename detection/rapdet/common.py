@@ -121,7 +121,10 @@ def load_config(path: str | os.PathLike) -> dict:
 
 
 def config_hash(cfg: dict) -> str:
+    from .baselines import SIMULATOR_REVISION
     sub = {k: cfg[k] for k in EXPERIMENT_KEYS}
+    if SIMULATOR_REVISION > 1:          # revision 1 kept the hash it always had
+        sub["simulator_revision"] = SIMULATOR_REVISION
     return hashlib.sha256(json.dumps(sub, sort_keys=True).encode()).hexdigest()[:16]
 
 

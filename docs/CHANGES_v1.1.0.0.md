@@ -133,3 +133,14 @@ version). Current duckdb wheels need AVX/AVX2 and stop with `Illegal instruction
 CPU models, without them; `prepare` no longer installs duckdb. lot.sh checks that the detection
 packages load (not only that the environment exists): a run repairs an incomplete environment
 with `prepare` and, in per-set mode, stops at the start if the packages still cannot load.
+
+Baseline simulator edge cases (2026-12-23): two payload cases were passed through conseal silently.
+A payload larger than a method's capacity on a cover (above k*log2(q) for its k changeable
+elements) is now recorded as INFEASIBLE, left out of the detectors and counted in the feasibility
+table; before, conseal returned lambda = 0 and a change pattern that carried fewer bits than
+recorded. A payload smaller than what the zero-cost changes already carry (side-informed costs are 0
+at |e| = 0.5) made conseal warn "target unreachable, lambda is infinite" and return NaN
+probabilities, which changed every zero-cost coefficient; the exact lambda -> infinity limit is used
+now. Ordinary payloads give identical changes (checked on 60 random cases). baselines.SIMULATOR_REVISION
+is part of the detection configuration hash, so images finished with the old simulator are embedded
+again when the detection runs next.

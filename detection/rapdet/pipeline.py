@@ -213,6 +213,9 @@ def process_image(job) -> dict:
                         changes_Cb=int(np.count_nonzero(deltas[1])),
                         changes_Cr=int(np.count_nonzero(deltas[2])),
                         seconds=round(secs, 2))
+                except baselines.Infeasible as e:
+                    rec(setting=skey, method=m, status="INFEASIBLE", qf=qf, bits=bits,
+                        error=str(e)[:400])
                 except Exception as e:  # noqa: BLE001
                     rec(setting=skey, method=m, status="ERROR", qf=qf, bits=bits,
                         error=repr(e)[:400])
