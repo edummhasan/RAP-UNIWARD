@@ -144,3 +144,9 @@ probabilities, which changed every zero-cost coefficient; the exact lambda -> in
 now. Ordinary payloads give identical changes (checked on 60 random cases). baselines.SIMULATOR_REVISION
 is part of the detection configuration hash, so images finished with the old simulator are embedded
 again when the detection runs next.
+
+Detection settings written atomically (2026-12-23): `study.json` was rewritten in place at every
+detection start, so a run stopped at that moment could leave it empty, and the next detection failed
+at once with `JSONDecodeError`. setup and the resource refresh now write it through a temporary file
+and an atomic rename, and a missing or damaged `study.json` is rebuilt from the template (the same
+settings setup writes) before a detection starts.

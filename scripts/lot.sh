@@ -204,12 +204,36 @@ pid_alive() { [[ -f "$1" ]] && kill -0 "$(<"$1")" 2>/dev/null; }
 # Read the whole status output (a reader that stops early, like grep -q, makes it fail on a closed pipe).
 batch_status() { local st; st="$(scripts/background.sh status 2>/dev/null)" || true; printf '%s\n' "$st"; }
 batch_running() { [[ "$(batch_status)" == RUNNING* ]]; }
+write_study() {  # (re)create the lot's detection settings from the template; written atomically
+  local dgeo="${DET_GEOMETRIES:-444,422,420,440,411,441,410}"
+  python3 - "$LOT_DIR/study.json" <<EOF
+import json, os, sys
+p = sys.argv[1]
+c = json.load(open("$ROOT/detection/config.example.json"))
+c.update(repo="$ROOT", images="$PNG_DIR", messages="$LOT_DIR/messages", work="$LOT_DIR/detection",
+         geometries="$dgeo".split(","), qfs=[int(q) for q in "${DET_QFS:-}".split(",") if q.strip()],
+         min_images=int("${DET_MIN_IMAGES:-20}"), splits=int("${DET_SPLITS:-10}"))
+with open(p + ".tmp", "w") as fh:
+    json.dump(c, fh, indent=2)
+os.replace(p + ".tmp", p)
+EOF
+}
+
 study_resources() {  # refresh the resource keys of the lot's detection settings
+  # A run stopped while the file was being rewritten (before this was atomic) could leave it empty.
+  if ! python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$LOT_DIR/study.json" 2>/dev/null; then
+    echo "$NAME: detection settings (study.json) missing or damaged - written again from the template"
+    write_study
+  fi
   python3 - "$LOT_DIR/study.json" "$DET_WORKERS" "$DET_JAVA_OPTS" <<'EOF'
-import json, sys
+import json, os, sys
 p, workers, opts = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-c = json.load(open(p)); c.update(workers=workers, java_opts=opts)
-json.dump(c, open(p, "w"), indent=2)
+with open(p) as fh:
+    c = json.load(fh)
+c.update(workers=workers, java_opts=opts)
+with open(p + ".tmp", "w") as fh:
+    json.dump(c, fh, indent=2)
+os.replace(p + ".tmp", p)
 EOF
 }
 
@@ -540,15 +564,7 @@ png_count=$npng
 geometries=$LOT_GEOMETRIES
 conditions=$(( npng * ${#ids[@]} * ngeo ))
 EOF
-  dgeo="${DET_GEOMETRIES:-444,422,420,440,411,441,410}"
-  python3 - <<EOF
-import json
-c = json.load(open("$ROOT/detection/config.example.json"))
-c.update(repo="$ROOT", images="$PNG_DIR", messages="$LOT_DIR/messages", work="$LOT_DIR/detection",
-         geometries="$dgeo".split(","), qfs=[int(q) for q in "${DET_QFS:-}".split(",") if q.strip()],
-         min_images=int("${DET_MIN_IMAGES:-20}"), splits=int("${DET_SPLITS:-10}"))
-json.dump(c, open("$LOT_DIR/study.json", "w"), indent=2)
-EOF
+  write_study
   study_resources
   echo "$NAME ready in $LOT_DIR"
   sed -n 's/^\(messages\|png_count\|geometries\|conditions\)=/  \1: /p' "$LOT_DIR/lot.info"
