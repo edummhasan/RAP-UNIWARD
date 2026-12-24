@@ -1,5 +1,7 @@
 # Message lots: embedding, extraction check, detection and results packages
 
+Operator's cheat sheet (status, restarts, disk space, errors and fixes): [MAINTENANCE.md](MAINTENANCE.md).
+
 `scripts/lot.sh` runs the experiments one **message lot** at a time and keeps everything a lot
 produces in one folder, `message_lot_X/`, with a results package
 `RAP-UNIWARD-1.1.0.0_message_lot_X.zip`. Lot X takes messages `(X−1)·5+1 … X·5` of
