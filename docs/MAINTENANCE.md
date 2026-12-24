@@ -89,7 +89,7 @@ Example (lot 2 during its detection):
 | `RUNNING` | being worked on now (a run's stage, the embedding batch or a detection) |
 | `NOT DONE` | not started or not finished; a failed last attempt is shown with its exit code and log |
 | `OUTDATED` | finished, but older than what it depends on (e.g. a detection made before the 2026-12-23 fix, a package older than a report): run that stage again |
-| `PROBLEM` | finished with failures: failed extraction checks, wrong-key controls not rejected, detection images with no result at all |
+| `PROBLEM` | finished with failures: failed extraction checks, wrong-key controls not rejected, detection images that failed with errors |
 
 The `next` lines give the command for each open point. While a run is going they say so instead,
 since the run continues by itself. The exit status is 0 only when every stage is OK, so
@@ -437,7 +437,8 @@ If `git stash pop` reports a conflict, the edits stay in `git stash list`; resol
 | `JSONDecodeError` right after `detect started` | empty `study.json` (old lot.sh, run stopped mid-write) | update; it is rebuilt automatically |
 | `FileNotFoundError: no .png files in .../input` | PNGs missing on this machine | copy the same 3,550 PNGs back into `input/` |
 | `OSError: [Errno 28] No space left on device` | disk full | section 5; for detection also `rm -rf results/message_lot_X/detection` before restarting, since images finished with `ok=0/...` would be skipped |
-| `ok=0/42` on a detection image | every job of that image failed (often a full disk) | fix the cause, delete the lot's `detection/` folder, run `detect X` again |
+| `ok=0/42` on a detection image, with `ERROR` records | every job of that image failed (often a full disk) | fix the cause, delete the lot's `detection/` folder, run `detect X` again |
+| `ok=0/42` with only `INFEASIBLE` and `NO_COVER` | RAP-UNIWARD found no QF for that image in any geometry, so there is no stego to compare (one of the images with no verified output) | nothing: a correct result, counted in the report's feasibility table |
 | cleanup: `the extraction check found failures` | at least one set's latest check is FAIL | list them (section 7) |
 | `Not possible to fast-forward` / `You have unstaged changes` | server has its own commits or edits | section 8 (rebase with stash) |
 | `previous rebase directory .git/rebase-apply still exists` | a stuck `git am` | `git am --quit` |

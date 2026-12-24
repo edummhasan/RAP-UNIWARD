@@ -277,7 +277,10 @@ def main() -> int:
     mans = [Path(m) for m in glob.glob(str(d / "detection" / "manifest" / "*.json"))
             if not m.endswith(".partial.json")]
     now_hash = config_hash(a.python, root, d / "study.json") if (mans and study_ok) else None
-    complete = with_ok = damaged = old = 0
+    # An image without any OK record is either "no RAP output" (RAP-UNIWARD found no QF in range in
+    # any geometry: INFEASIBLE, and the cover and comparison methods NO_COVER, which is a correct
+    # result) or damaged (ERROR records, e.g. a full disk); only damaged images need redoing.
+    complete = with_ok = damaged = no_rap = old = 0
     for m in mans:
         try:
             j = json.loads(m.read_text())
@@ -285,12 +288,18 @@ def main() -> int:
             damaged += 1
             continue
         complete += bool(j.get("complete"))
-        ok = sum(x.get("status") == "OK" for x in j.get("records", []))
+        recs = j.get("records", [])
+        ok = sum(x.get("status") == "OK" for x in recs)
         with_ok += ok > 0
-        damaged += bool(j.get("complete")) and ok == 0
+        if j.get("complete") and ok == 0:
+            if recs and all(x.get("status") in ("INFEASIBLE", "NO_COVER") for x in recs):
+                no_rap += 1
+            else:
+                damaged += 1
         old += bool(now_hash) and j.get("config_hash") != now_hash
     detail = (f"{len(mans)} of {n_images} images processed, {with_ok} with results"
-              + (f", {damaged} with no result at all" if damaged else "")
+              + (f", {no_rap} where RAP-UNIWARD has no output (nothing to compare)" if no_rap else "")
+              + (f", {damaged} FAILED (errors, e.g. a full disk)" if damaged else "")
               + (f", {old} made with older code" if old else "")
               + ("" if now_hash or not mans else " (code check skipped: no detection environment)"))
     if detecting:
@@ -302,14 +311,14 @@ def main() -> int:
                   + "; made before the detection fix", f"{cmd} detect {lot}")
         elif damaged:
             r.add("detection", "PROBLEM", f"report {stamp(mtime(det_rep))}; " + detail,
-                  f"images with no result are skipped on restart: delete {d / 'detection'} and run "
+                  f"failed images are skipped on restart: delete {d / 'detection'} and run "
                   f"{cmd} detect {lot}")
         else:
             r.add("detection", "OK", f"report ({stamp(mtime(det_rep))}); " + detail)
     else:
         hint = f"{cmd} detect {lot}"
         if damaged:
-            hint = f"delete {d / 'detection'} (images with no result would be skipped), then {hint}"
+            hint = f"delete {d / 'detection'} (failed images would be skipped), then {hint}"
         r.add("detection", "NOT DONE", detail + last_failure("detect"), hint)
 
     # ---- package and cleanup ------------------------------------------------------------------

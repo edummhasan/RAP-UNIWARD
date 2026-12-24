@@ -155,3 +155,6 @@ settings setup writes) before a detection starts.
 whether each succeeded (OK, RUNNING, NOT DONE, OUTDATED, PROBLEM), with the evidence and the next
 command; `tools/lot_check.py` reads files only. Exit status 0 when every stage is OK.
 docs/MAINTENANCE.md describes it.
+`check` tells detection images where RAP-UNIWARD found no QF in any geometry (only INFEASIBLE and
+NO_COVER records: nothing to compare, a correct result) apart from images that failed with errors;
+only the latter are a PROBLEM (2026-12-24).
