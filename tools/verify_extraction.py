@@ -209,6 +209,9 @@ def main(argv=None) -> int:
                          "are moved to stego_failed/)")
     ap.add_argument("--control-every", type=int, default=1000,
                     help="with --follow: wrong-key control on about 1 in N checked outputs")
+    ap.add_argument("--recheck-failed", action="store_true",
+                    help="with --follow --delete-passed: check every set whose latest check failed once more "
+                         "(its stego is taken back from stego_failed/), whatever the reason")
     ap.add_argument("--final", action="store_true",
                     help="with --follow: last pass; adds the audit's status counts and sets the exit status")
     ap.add_argument("--per-set", type=Path, metavar="DIR",
@@ -350,10 +353,13 @@ def recheck_rows(a, checks: list) -> list:
         k = (r["image"], r["message"], r["geometry"])
         if k not in latest or r["completed_utc"] >= latest[k]["completed_utc"]:
             latest[k] = r
-    want = {(k, r["completed_utc"]) for k, r in latest.items()
-            if r["result"] != "PASS" and not r.get("heap_retry")
-            and "OutOfMemoryError" in (r.get("log_tail") or "") + (r.get("reason") or "")
-            + (r.get("reference_status") or "")}
+    if getattr(a, "recheck_failed", False):      # asked for: every set whose latest check failed
+        want = {(k, r["completed_utc"]) for k, r in latest.items() if r["result"] != "PASS"}
+    else:                                        # automatic: only sets that ran out of memory, once
+        want = {(k, r["completed_utc"]) for k, r in latest.items()
+                if r["result"] != "PASS" and not r.get("heap_retry")
+                and "OutOfMemoryError" in (r.get("log_tail") or "") + (r.get("reason") or "")
+                + (r.get("reference_status") or "")}
     if not want:
         return []
     rows = []

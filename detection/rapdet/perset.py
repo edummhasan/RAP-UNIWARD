@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections import defaultdict
 from multiprocessing import get_context
 from pathlib import Path
@@ -43,6 +44,22 @@ VERSION_FILE = Path(__file__).resolve().parents[2] / "VERSION"
 
 def _geom_code(label: str) -> str:            # "4:2:0" -> "420"
     return label.replace(":", "")
+
+
+def _save_atomic(target: Path, vector) -> None:
+    """Write a feature vector through a temporary file unique to this call, then rename it.
+
+    The checkers are threads of one process, and two sets of the same image, geometry and QF share
+    one cover vector: a name made from the process id alone let two threads write and rename the same
+    temporary file, and the second rename failed ("No such file or directory"). Both threads compute
+    the same vector, so whichever rename lands last is right.
+    """
+    tmp = target.with_name(f"{target.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp.npy")
+    try:
+        np.save(tmp, np.asarray(vector).astype(np.float16))
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _run(cmd: list, env: dict, timeout: int):
@@ -107,12 +124,8 @@ def process_set(row: dict, png: str, feature_dir: Path, env: dict, run_sh: Path,
             return {**out, "reference_status": f"MISMATCH header geometry {hg}"}
         try:
             if not cover_f.exists():             # same image, geometry and QF share one cover vector
-                tmpf = cover_f.with_suffix(f".{os.getpid()}.tmp.npy")
-                np.save(tmpf, features.dctr(jr, qf).astype(np.float16))
-                os.replace(tmpf, cover_f)
-            tmpf = stego_f.with_suffix(f".{os.getpid()}.tmp.npy")
-            np.save(tmpf, features.dctr(js, qf).astype(np.float16))
-            os.replace(tmpf, stego_f)
+                _save_atomic(cover_f, features.dctr(jr, qf))
+            _save_atomic(stego_f, features.dctr(js, qf))
         except Exception as exc:
             return {**out, "reference_status": f"ERROR features {exc}"[:240]}
     out.update(reference_status="OK", cover_feature=str(cover_f.relative_to(feature_dir)),

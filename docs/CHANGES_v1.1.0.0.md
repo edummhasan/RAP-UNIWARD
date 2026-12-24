@@ -158,3 +158,10 @@ docs/MAINTENANCE.md describes it.
 `check` tells detection images where RAP-UNIWARD found no QF in any geometry (only INFEASIBLE and
 NO_COVER records: nothing to compare, a correct result) apart from images that failed with errors;
 only the latter are a PROBLEM (2026-12-24).
+
+Per-set feature race; `recheck` (2026-12-24): the checker threads of one process saved the shared
+cover vector of an image, geometry and QF under a temporary name made from the process id alone, so
+two sets of the same image checked at once could collide and one failed with "No such file or
+directory" although its extraction passed (one set in lot 2). Feature files are now written through a
+temporary name unique to each call. `scripts/lot.sh recheck X` checks every set whose latest check
+failed once more (verify_extraction.py --recheck-failed), taking its stego back from stego_failed/.

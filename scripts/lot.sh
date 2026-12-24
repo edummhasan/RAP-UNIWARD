@@ -31,6 +31,7 @@
 #   scripts/lot.sh cleanup       X         delete the lot's stego JPEGs once every stage has succeeded
 #                                          (DRY_RUN=true lists them first; FORCE_CLEANUP=true skips the checks)
 #   scripts/lot.sh status        X         one-screen overview of lot X
+#   scripts/lot.sh recheck       X         check again every set of lot X whose latest extraction check failed
 #   scripts/lot.sh check         [X]       which stages of lot X (or of every lot) are finished, and
 #                                          whether each succeeded: OK, RUNNING, NOT DONE, OUTDATED, PROBLEM
 #   scripts/lot.sh list                    all lots and their messages
@@ -47,7 +48,7 @@ VERSION="$(<VERSION)"
 SETTINGS="${LOT_SETTINGS:-$ROOT/config/lot.env}"
 
 die() { echo "lot.sh: $*" >&2; exit 2; }
-usage() { sed -n '2,43p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,44p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 [[ $# -ge 1 ]] || usage 2
 CMD="$1"; shift
@@ -263,7 +264,7 @@ stamp() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 record() { echo "$(date '+%Y-%m-%d %H:%M:%S')  $1  $2" >> "$LOT_DIR/run_summary.txt"; }
 stream_pass() {  # one incremental extraction check of new outputs; "final" adds the totals
   local final=() rc=0
-  [[ "${1:-}" == final ]] && final=(--final)
+  if [[ "${1:-}" == final ]]; then final=(--final); shift; fi   # further arguments go to the checker
   [[ -f "$LOT_DIR/records/audit_final_qf.csv" ]] || return 0
   [[ -n "${RAP_ENC_KEY:-}" && -n "${RAP_XOR_KEY:-}" && -n "${RAP_STC_KEY:-}" ]] || need_keys
   local py=python3 perset=()
@@ -273,7 +274,7 @@ stream_pass() {  # one incremental extraction check of new outputs; "final" adds
     taskset -c "${STREAM_LIST:-$CORES_LIST}" "$py" tools/verify_extraction.py \
     --follow --delete-passed --audit "$LOT_DIR/records/audit_final_qf.csv" --out "$LOT_DIR/verification" \
     --png-dir "$PNG_DIR" --workers "$STREAM_VERIFY_WORKERS" --control-every "${CONTROL_EVERY:-1000}" \
-    --label "$NAME" "${perset[@]}" "${final[@]}" || rc=$?
+    --label "$NAME" "${perset[@]}" "${final[@]}" "$@" || rc=$?
   return $rc
 }
 pending_input() {  # PNG folder for the batch: PNG_DIR, or links to the images not yet finished
@@ -903,6 +904,22 @@ EOF
   [[ -f "$zipf" ]] && echo "  package: $zipf" || true
   [[ -f "$LOT_DIR/CLEANED.txt" ]] && echo "  stego JPEGs deleted: $(tail -1 "$LOT_DIR/CLEANED.txt" | cut -d: -f1-3)" || true
   [[ -f "$LOT_DIR/run_summary.txt" ]] && { echo "  last stages of 'run':"; tail -n 6 "$LOT_DIR/run_summary.txt" | sed 's/^/    /'; } || true
+  ;;
+
+recheck)
+  need_setup
+  [[ -f "$LOT_DIR/CLEANED.txt" ]] && die "$NAME: cleanup already deleted its stego JPEGs; nothing left to re-check"
+  [[ -f "$LOT_DIR/verification/extraction_check.csv" ]] || die "$NAME: no extraction check yet"
+  export CONTROL_DIR="$LOT_LOGS/embedding"
+  batch_running && die "$NAME: its embedding is running; its own checks handle new outputs (re-check after it finishes)"
+  if pid_alive "$RUN_LOGS/run.pid" && grep -qw "$LOT" "$RUN_LOGS/run.lots" 2>/dev/null; then
+    case "$(grep -o "lot $LOT: [a-z]* started" "$(cat "$RUN_LOGS/run.current")" 2>/dev/null | tail -1)" in
+      *": embed started"|*": verify started") die "$NAME: a run is checking this lot right now; re-check after that stage" ;;
+    esac
+  fi
+  [[ -d "$LOT_DIR/perset" ]] && PER_SET=true      # per-set lots compute the detection features again too
+  echo "$NAME: checking every set whose latest check failed once more"
+  stream_pass final --recheck-failed
   ;;
 
 check)

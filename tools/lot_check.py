@@ -236,7 +236,7 @@ def main() -> int:
     if verified and len(latest) >= verified and emb_done:
         if failed or bad_ctrl:
             r.add("extraction", "PROBLEM", detail,
-                  "list the failed sets: section 7 of docs/MAINTENANCE.md")
+                  f"see why (section 7 of docs/MAINTENANCE.md), then: {cmd} recheck {lot}")
         else:
             r.add("extraction", "OK", detail)
     elif emb_pid or stage_now in ("embed", "verify"):

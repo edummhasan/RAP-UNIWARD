@@ -123,6 +123,7 @@ scripts/lot.sh detect-stop X
 scripts/lot.sh classify X                               # per-set report from the saved features
 scripts/lot.sh package X                                # rebuild the result package
 scripts/lot.sh cleanup X DRY_RUN=true                   # what cleanup would delete, deleting nothing
+scripts/lot.sh recheck X                                # check the lot's failed sets once more
 ```
 
 Stages in order: `setup, embed, verify, numbers, classify, package, cleanup, detect, package, cleanup`.
@@ -337,6 +338,17 @@ EOF
 `OutOfMemoryError` in the log means the checker's Java heap was too small; the checks retry with
 4x the heap and re-check such sets by themselves. Their JPEGs wait in `stego_failed/`.
 
+To check every failed set of a finished lot once more (any reason; the stego is taken back from
+`stego_failed/`, checked with a bigger heap, and its features computed again in per-set mode):
+
+```bash
+scripts/lot.sh recheck X
+scripts/lot.sh check X          # extraction should now be OK
+```
+
+It refuses while the lot's embedding or a run's embed/verify stage is going (their own checks
+handle the outputs then). A set that still fails after `recheck` is a real failure to look at.
+
 ### Wrong-key controls (every one must be REJECTED)
 
 ```bash
@@ -439,7 +451,8 @@ If `git stash pop` reports a conflict, the edits stay in `git stash list`; resol
 | `OSError: [Errno 28] No space left on device` | disk full | section 5; for detection also `rm -rf results/message_lot_X/detection` before restarting, since images finished with `ok=0/...` would be skipped |
 | `ok=0/42` on a detection image, with `ERROR` records | every job of that image failed (often a full disk) | fix the cause, delete the lot's `detection/` folder, run `detect X` again |
 | `ok=0/42` with only `INFEASIBLE` and `NO_COVER` | RAP-UNIWARD found no QF for that image in any geometry, so there is no stego to compare (one of the images with no verified output) | nothing: a correct result, counted in the report's feasibility table |
-| cleanup: `the extraction check found failures` | at least one set's latest check is FAIL | list them (section 7) |
+| cleanup: `the extraction check found failures` | at least one set's latest check is FAIL | list them (section 7), then `scripts/lot.sh recheck X` |
+| `reference/features: ERROR features [Errno 2] No such file or directory: ...cover.<pid>.tmp.npy` | two checker threads saved the same shared cover vector under one temporary name (fixed 2026-12-24); the extraction itself passed | update, then `scripts/lot.sh recheck X` |
 | `Not possible to fast-forward` / `You have unstaged changes` | server has its own commits or edits | section 8 (rebase with stash) |
 | `previous rebase directory .git/rebase-apply still exists` | a stuck `git am` | `git am --quit` |
 | `command not found` for lines like `classify ...` or `File "..."` | output pasted into the shell | paste commands only |
