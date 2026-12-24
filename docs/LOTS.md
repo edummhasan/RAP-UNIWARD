@@ -1,6 +1,7 @@
 # Message lots: embedding, extraction check, detection and results packages
 
 Operator's cheat sheet (status, restarts, disk space, errors and fixes): [MAINTENANCE.md](MAINTENANCE.md).
+Which stages of a lot are finished, and whether each succeeded: `scripts/lot.sh check X` (or `check` for every lot).
 
 `scripts/lot.sh` runs the experiments one **message lot** at a time and keeps everything a lot
 produces in one folder, `message_lot_X/`, with a results package

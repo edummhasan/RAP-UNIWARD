@@ -150,3 +150,8 @@ detection start, so a run stopped at that moment could leave it empty, and the n
 at once with `JSONDecodeError`. setup and the resource refresh now write it through a temporary file
 and an atomic rename, and a missing or damaged `study.json` is rebuilt from the template (the same
 settings setup writes) before a detection starts.
+
+`scripts/lot.sh check [X]` (2026-12-24): for one lot or every lot, which stages are finished and
+whether each succeeded (OK, RUNNING, NOT DONE, OUTDATED, PROBLEM), with the evidence and the next
+command; `tools/lot_check.py` reads files only. Exit status 0 when every stage is OK.
+docs/MAINTENANCE.md describes it.

@@ -55,56 +55,51 @@ echo "checked: $(( $(wc -l < results/message_lot_X/verification/extraction_check
 df -h / | tail -1
 ```
 
-### Overall state of every lot
+### Which stages are finished, and did they succeed?
 
-Prints, for each lot, whether embedding, extraction check, classify and detection are done.
-Read-only, safe at any time:
+One command answers it for one lot or for every lot. It only reads files, so it is safe while jobs
+run:
 
 ```bash
-python3 - <<'EOF'
-import csv, sys, os, glob, json, datetime
-csv.field_size_limit(sys.maxsize)
-UTC = datetime.timezone.utc
-root = os.path.expanduser("~/RAP-UNIWARD/results")
-FIX = datetime.datetime(2026, 12, 23, 17, 0, tzinfo=UTC)   # detection fix (baselines simulator)
-def when(p): return datetime.datetime.fromtimestamp(os.path.getmtime(p), UTC)
-for lot in sorted(glob.glob(f"{root}/message_lot_*")):
-    print("==", os.path.basename(lot))
-    info = dict(l.strip().split("=", 1) for l in open(f"{lot}/lot.info") if "=" in l)
-    total = int(info.get("conditions", 0))
-    conds, ok = set(), set()
-    a = f"{lot}/records/audit_final_qf.csv"
-    if os.path.exists(a):
-        for r in csv.DictReader(open(a, newline="")):
-            k = (r["image_id_text"], r["message_id_text"], r["sampling_geometry"]); conds.add(k)
-            if r["status"] == "VERIFIED_SUCCESS": ok.add(k)
-    print(f"  embedding : {len(conds)} of {total} conditions, {len(ok)} verified -> "
-          + ("DONE" if total and len(conds) >= total else "NOT finished"))
-    latest = {}
-    c = f"{lot}/verification/extraction_check.csv"
-    if os.path.exists(c):
-        for r in csv.DictReader(open(c, newline="")):
-            k = (r["image"], r["message"], r["geometry"])
-            if k not in latest or r["completed_utc"] >= latest[k]["completed_utc"]: latest[k] = r
-    p = sum(r["result"] == "PASS" for r in latest.values())
-    print(f"  extraction: {len(latest)} of {len(ok)} checked, {p} passed, {len(latest) - p} failed -> "
-          + ("DONE" if ok and len(latest) >= len(ok) else "NOT finished"))
-    rep = f"{lot}/perset/results/REPORT_perset_v1.1.0.0.md"
-    print("  classify  : " + (f"DONE ({when(rep):%Y-%m-%d %H:%M} UTC)" if os.path.exists(rep) else "NOT done"))
-    mans = [m for m in glob.glob(f"{lot}/detection/manifest/*.json") if not m.endswith(".partial.json")]
-    good = 0
-    for m in mans:
-        try:
-            d = json.load(open(m)); good += any(x.get("status") == "OK" for x in d.get("records", []))
-        except Exception: pass
-    det = f"{lot}/detection/results/REPORT_v1.1.0.0.md"
-    if os.path.exists(det):
-        state = f"DONE ({when(det):%Y-%m-%d %H:%M} UTC)" + ("" if when(det) > FIX else " - made BEFORE the fix, run it again")
-    else:
-        state = f"NOT done ({len(mans)} of 3550 images processed, {good} with results)"
-    print("  detection : " + state)
-EOF
+scripts/lot.sh check 2          # lot 2
+scripts/lot.sh check            # every lot in results/
 ```
+
+Example (lot 2 during its detection):
+
+```
+== message_lot_2   messages 006 007 008 009 010   (/home/scc/RAP-UNIWARD/results/message_lot_2)
+  now running : run (stage detect)
+  setup       : OK        5 message(s), 3550 images, 124250 conditions
+  embedding   : OK        124250 of 124250 conditions; 121813 verified (98.04 %), 2437 without output
+  extraction  : PROBLEM   121813 of 121813 checked: 121812 passed, 1 failed; 124 wrong-key controls, all rejected
+  numbers     : OK        paper_numbers/SUMMARY.md (2026-12-23 15:40 UTC)
+  classify    : OK        perset report (2026-12-23 15:52 UTC)
+  detection   : RUNNING   1006 of 3550 images processed, 1005 with results
+  package     : OUTDATED  RAP-UNIWARD-1.1.0.0_message_lot_2.zip (...) is older than the newest report
+  cleanup     : NOT DONE  stego JPEGs, cache and features kept
+  result      : needs a look: extraction, package; not finished: detection, cleanup
+  next        : list the failed sets: section 7 of docs/MAINTENANCE.md
+  ...
+```
+
+| State | Meaning |
+|---|---|
+| `OK` | finished and successful |
+| `RUNNING` | being worked on now (a run's stage, the embedding batch or a detection) |
+| `NOT DONE` | not started or not finished; a failed last attempt is shown with its exit code and log |
+| `OUTDATED` | finished, but older than what it depends on (e.g. a detection made before the 2026-12-23 fix, a package older than a report): run that stage again |
+| `PROBLEM` | finished with failures: failed extraction checks, wrong-key controls not rejected, detection images with no result at all |
+
+The `next` lines give the command for each open point. While a run is going they say so instead,
+since the run continues by itself. The exit status is 0 only when every stage is OK, so
+`scripts/lot.sh check 3 && echo "lot 3 complete"` works in scripts.
+
+What each stage's check looks at: the audit (`records/audit_final_qf.csv`, one result per
+condition), the latest independent check of each set and the wrong-key controls (`verification/`),
+`paper_numbers/SUMMARY.md`, the per-set report, the detection manifests (also whether they were made
+by the current code, using `~/rapdet-venv`) and its report, the package in `results/packages/`, and
+`CLEANED.txt`.
 
 ### Where the results are
 

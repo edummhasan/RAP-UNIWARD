@@ -31,6 +31,8 @@
 #   scripts/lot.sh cleanup       X         delete the lot's stego JPEGs once every stage has succeeded
 #                                          (DRY_RUN=true lists them first; FORCE_CLEANUP=true skips the checks)
 #   scripts/lot.sh status        X         one-screen overview of lot X
+#   scripts/lot.sh check         [X]       which stages of lot X (or of every lot) are finished, and
+#                                          whether each succeeded: OK, RUNNING, NOT DONE, OUTDATED, PROBLEM
 #   scripts/lot.sh list                    all lots and their messages
 #
 # Lot X uses messages (X-1)*LOT_SIZE+1 ... X*LOT_SIZE of MSG_SOURCE in name order, or the ids in
@@ -45,7 +47,7 @@ VERSION="$(<VERSION)"
 SETTINGS="${LOT_SETTINGS:-$ROOT/config/lot.env}"
 
 die() { echo "lot.sh: $*" >&2; exit 2; }
-usage() { sed -n '2,41p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,43p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 [[ $# -ge 1 ]] || usage 2
 CMD="$1"; shift
@@ -901,6 +903,22 @@ EOF
   [[ -f "$zipf" ]] && echo "  package: $zipf" || true
   [[ -f "$LOT_DIR/CLEANED.txt" ]] && echo "  stego JPEGs deleted: $(tail -1 "$LOT_DIR/CLEANED.txt" | cut -d: -f1-3)" || true
   [[ -f "$LOT_DIR/run_summary.txt" ]] && { echo "  last stages of 'run':"; tail -n 6 "$LOT_DIR/run_summary.txt" | sed 's/^/    /'; } || true
+  ;;
+
+check)
+  if [[ -n "$LOT" ]]; then lots=("$LOT"); else
+    mapfile -t lots < <(for f in "$WORK"/message_lot_*/lot.info; do [[ -f "$f" ]] || continue
+                          d="${f%/lot.info}"; echo "${d##*_}"; done | sort -n)
+  fi
+  [[ ${#lots[@]} -gt 0 ]] || die "no lots in $WORK"
+  rc=0
+  for LOT in "${lots[@]}"; do
+    need_setup
+    python3 tools/lot_check.py --lot "$LOT" --lot-dir "$LOT_DIR" --lot-logs "$LOT_LOGS" --run-logs "$RUN_LOGS" \
+      --package "$WORK/packages/RAP-UNIWARD-${VERSION}_${NAME}.zip" --version "$VERSION" --python "$PY" || rc=1
+    echo
+  done
+  exit $rc
   ;;
 
 list)
